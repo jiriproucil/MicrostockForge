@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import time
 from pathlib import Path
 
@@ -67,6 +68,49 @@ ONLINE_UPSCALE_MODELS = {
     "Stable Creative Upscale": "creative",
 }
 
+# Stability AI documents Fast and Creative Upscale inputs of up to about one
+# megapixel (1,048,576 px); Conservative accepts much larger images. Checking
+# this locally gives a clear message instead of an HTTP 400 after the upload.
+STABILITY_SMALL_INPUT_MAX_PIXELS = 1_048_576
+
+# Aspect ratios accepted by both Stability AI and Gemini image generation.
+# Other ratios (for example 19:13 from a 1216 x 832 canvas) make the API fail
+# or, for OpenAI, silently fall back to a square image.
+SUPPORTED_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "4:5", "5:4", "9:16", "16:9", "21:9")
+
+
+def _ratio_value(ratio: str) -> float:
+    numerator, denominator = ratio.split(":")
+    return int(numerator) / int(denominator)
+
+
+def nearest_aspect_ratio(width: int, height: int) -> str:
+    """Return the supported aspect ratio closest to ``width`` x ``height``."""
+    target = math.log(max(int(width), 1) / max(int(height), 1))
+    return min(
+        SUPPORTED_ASPECT_RATIOS,
+        key=lambda ratio: abs(math.log(_ratio_value(ratio)) - target),
+    )
+
+
+def _normalize_aspect_ratio(aspect_ratio: str) -> str:
+    if aspect_ratio in SUPPORTED_ASPECT_RATIOS:
+        return aspect_ratio
+    try:
+        width, height = (int(part) for part in str(aspect_ratio).split(":"))
+        return nearest_aspect_ratio(width, height)
+    except (ValueError, ZeroDivisionError):
+        return "1:1"
+
+
+def _openai_size(aspect_ratio: str) -> str:
+    ratio = _ratio_value(_normalize_aspect_ratio(aspect_ratio))
+    if ratio >= 1.2:
+        return "1536x1024"
+    if ratio <= 1 / 1.2:
+        return "1024x1536"
+    return "1024x1024"
+
 
 def _resolve(mapping: dict[str, str], value: str) -> str:
     return mapping.get(value, value)
@@ -100,6 +144,8 @@ class OfflineMetadataGenerator:
             ) from exc
 
         requested = (device_choice or "Auto").lower()
+        if requested.startswith("auto"):  # "Auto" or the Czech "Automaticky"
+            requested = "auto"
         if requested.startswith("cuda") or (requested == "auto" and torch.cuda.is_available()):
             device = "cuda"
             dtype = torch.float16
@@ -164,13 +210,13 @@ def generate_online_image(
         raise ValueError(f"Missing {provider} API key.")
     import requests
     model = _resolve(ONLINE_IMAGE_MODELS.get(provider, {}), model_choice)
+    aspect_ratio = _normalize_aspect_ratio(aspect_ratio)
 
     if provider == "OpenAI":
-        size_map = {"1:1": "1024x1024", "16:9": "1536x1024", "3:2": "1536x1024", "9:16": "1024x1536", "2:3": "1024x1536"}
         response = requests.post(
             "https://api.openai.com/v1/images/generations",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={"model": model, "prompt": prompt, "size": size_map.get(aspect_ratio, "1024x1024"), "output_format": "jpeg"},
+            json={"model": model, "prompt": prompt, "size": _openai_size(aspect_ratio), "output_format": "jpeg"},
             timeout=timeout,
         )
         _raise_api_error(response, "OpenAI")
@@ -218,6 +264,13 @@ def stability_upscale(
         raise ValueError("Missing Stability AI API key.")
     import requests
     mode = _resolve(ONLINE_UPSCALE_MODELS, model_choice)
+    width, height = image.size
+    if mode in {"fast", "creative"} and width * height > STABILITY_SMALL_INPUT_MAX_PIXELS:
+        raise ValueError(
+            f"The image is {width}x{height} px ({width * height / 1_000_000:.1f} MP), but Stability "
+            f"{mode.capitalize()} Upscale accepts at most about 1 MP. Choose Stable Conservative "
+            "Upscale or the offline Real-ESRGAN upscaler for larger images."
+        )
     source = io.BytesIO()
     image.convert("RGB").save(source, "JPEG", quality=95)
     source.seek(0)
@@ -236,9 +289,18 @@ def stability_upscale(
     if mode == "fast":
         return Image.open(io.BytesIO(response.content)).convert("RGB")
 
-    generation_id = response.json().get("id")
+    # Conservative answers immediately (JSON with a base64 image, or raw image
+    # bytes); Creative answers with a generation ID that has to be polled.
+    content_type = str((getattr(response, "headers", None) or {}).get("content-type", "")).lower()
+    if content_type.startswith("image/"):
+        return Image.open(io.BytesIO(response.content)).convert("RGB")
+    payload = response.json()
+    encoded = payload.get("image") if isinstance(payload, dict) else None
+    if isinstance(encoded, str) and encoded:
+        return Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+    generation_id = payload.get("id") if isinstance(payload, dict) else None
     if not generation_id:
-        raise RuntimeError("Stability AI did not return a generation ID.")
+        raise RuntimeError("Stability AI returned neither an image nor a generation ID.")
     result_url = f"https://api.stability.ai/v2beta/results/{generation_id}"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

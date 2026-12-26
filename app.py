@@ -31,6 +31,7 @@ import shutil
 import threading 
 import json 
 import sys 
+import traceback
 from pathlib import Path 
 import tkinter as tk 
 from tkinter import filedialog, ttk, messagebox 
@@ -46,10 +47,14 @@ from basicsr.archs.srvgg_arch import SRVGGNetCompact
 from gfpgan import GFPGANer 
 from queue import Empty, Queue 
 from microstock_utils import (
+    blend_face_restoration,
+    canonical_compute_engine,
     parse_metadata_response,
+    parse_trend_rows,
     read_embedded_metadata,
     safe_output_path,
     write_embedded_metadata,
+    write_json_atomic,
 )
 from offline_image_generator import (
     DEFAULT_MODEL,
@@ -66,6 +71,7 @@ from ai_backends import (
     ONLINE_UPSCALE_MODELS,
     OfflineMetadataGenerator,
     generate_online_image,
+    nearest_aspect_ratio,
     stability_upscale,
 )
  
@@ -99,7 +105,7 @@ ACCENT_BLUE_HOVER = "#2563eb"
 SIDEBAR_BG = ("#f1f5f9", "#0f172a")
 CARD_BG = ("#ffffff", "#1e293b")
 CARD_BORDER = ("#e2e8f0", "#334155")
-APP_VERSION = "2.1" 
+APP_VERSION = "2.1.1" 
 APP_AUTHOR = "jiriproucil <j.proucil@gmail.com>"
 DEFAULT_ONLINE_METADATA_PROFILE = f"Google Gemini | {DEFAULT_ONLINE_METADATA_MODEL}"
 
@@ -117,6 +123,7 @@ TRANSLATIONS = {
         "menu_about": " ℹ️ ABOUT",
         
         "status_ready": "Ready",
+        "status_done": "Done",
         "status_processing": "Processing...",
         
         "mode_upscale_only": "MODE: Upscale Only + Face Fix",
@@ -354,6 +361,7 @@ TRANSLATIONS = {
         "menu_about": " ℹ️ O PROGRAMU",
         
         "status_ready": "Připraven",
+        "status_done": "Hotovo",
         "status_processing": "Zpracovávám...",
         
         "mode_upscale_only": "REŽIM: Pouze zvětšení + retuš obličejů",
@@ -683,6 +691,7 @@ class CustomStdout:
 class FinalStockAIEnhancerApp(ctk.CTk): 
     def __init__(self): 
         super().__init__() 
+        self._loading_config = False  # True while load_config() fills the variables
  
         self.title("MicrostockForge – Automation Engine")
         self.geometry("1250x920")
@@ -973,7 +982,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.bind("<Configure>", self._on_window_configure) 
  
         self.update_ui_language()
-        self.on_provider_change(self.ai_provider.get())
+        self.apply_provider_ui()
         self.update_metadata_backend_ui()
         self.update_upscale_backend_ui()
         self.update_complete_model_lists()
@@ -1535,8 +1544,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
     def create_photo_trends_view(self): 
         self.photo_trends_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent") 
-        self.photo_trends_frame.grid_rowconfigure(0, weight=0)
-        self.photo_trends_frame.grid_rowconfigure(1, weight=1)
+        self.photo_trends_frame.grid_rowconfigure(0, weight=0)  # title
+        self.photo_trends_frame.grid_rowconfigure(1, weight=0)  # scanner controls
+        self.photo_trends_frame.grid_rowconfigure(2, weight=1)  # results table
+        self.photo_trends_frame.grid_rowconfigure(3, weight=0)  # export button
         self.photo_trends_frame.grid_columnconfigure(0, weight=1)
 
         self.p_trends_title = ctk.CTkLabel( 
@@ -1547,7 +1558,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.p_trends_title.grid(row=0, column=0, sticky="w", pady=(0, 20)) 
  
         self.trends_controls_card = CardFrame(self.photo_trends_frame, title="Scanner Controls")
-        self.trends_controls_card.grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 15))
+        self.trends_controls_card.grid(row=1, column=0, sticky="ew", padx=0, pady=(0, 15))
 
         self.photo_start_btn = ctk.CTkButton( 
             self.trends_controls_card.content, 
@@ -1588,7 +1599,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.photo_progress.set(0) 
  
         self.trends_data_card = CardFrame(self.photo_trends_frame, title="Trending Keywords Data")
-        self.trends_data_card.grid(row=1, column=0, sticky="nsew", pady=(0, 15))
+        self.trends_data_card.grid(row=2, column=0, sticky="nsew", pady=(0, 15))
 
         style = ttk.Style()
         style.theme_use("default")
@@ -1670,7 +1681,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             text_color="white",
             command=self.export_photo_trends_to_txt, 
         ) 
-        self.photo_export_btn.grid(row=2, column=0, sticky="ew") 
+        self.photo_export_btn.grid(row=3, column=0, sticky="ew") 
 
     def create_image_generation_view(self):
         self.image_generation_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
@@ -1725,7 +1736,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             font=ctk.CTkFont(size=12, weight="bold"),
         )
         self.lbl_generation_model.grid(row=2, column=0, columnspan=2, sticky="w")
-        self.image_model_entry = ctk.CTkOptionMenu(
+        self.image_model_entry = ctk.CTkComboBox(
             model_grid,
             variable=self.image_model_source,
             values=list(OFFLINE_IMAGE_MODELS),
@@ -2001,6 +2012,19 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.update_model_dropdown_list() 
         self.save_config() 
  
+    def apply_provider_ui(self):
+        """Show the key and model controls for the saved provider.
+
+        Unlike on_provider_change(), this keeps the saved model: that method
+        resets the model to the provider default and is meant for the user
+        switching provider, not for application start-up.
+        """
+        if self.ai_provider.get() == "Google Gemini":
+            self.entry_key.configure(textvariable=self.google_api_key)
+        else:
+            self.entry_key.configure(textvariable=self.openai_api_key)
+        self.update_model_dropdown_list()
+
     def on_model_change(self, choice): 
         if choice in ["Custom model...", "Vlastní model..."]: 
             self.custom_model_frame.pack(fill="x", pady=(5, 15)) 
@@ -2127,12 +2151,22 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.image_provider_menu.configure(state="normal" if online else "disabled")
         self.image_device_menu.configure(state="disabled" if online else "normal")
         self.image_offline_checkbox.configure(state="disabled" if online else "normal")
-        values = (
-            list(ONLINE_IMAGE_MODELS[self.image_online_provider.get()])
-            if online
-            else list(OFFLINE_IMAGE_MODELS)
-        )
-        self._set_menu_values(self.image_model_entry, self.image_model_source, values)
+        if online:
+            values = list(ONLINE_IMAGE_MODELS[self.image_online_provider.get()])
+            # Online providers only accept their own preset names.
+            self.image_model_entry.configure(values=values, state="readonly")
+            if self.image_model_source.get() not in values:
+                self.image_model_source.set(values[0])
+        else:
+            values = list(OFFLINE_IMAGE_MODELS)
+            # Offline mode also accepts a typed Hugging Face model ID or a local model folder.
+            self.image_model_entry.configure(values=values, state="normal")
+            online_labels = {
+                label for models in ONLINE_IMAGE_MODELS.values() for label in models
+            }
+            current = self.image_model_source.get().strip()
+            if not current or current in online_labels:
+                self.image_model_source.set(values[0])
 
     @staticmethod
     def _split_profile(value, default_provider=""):
@@ -2345,7 +2379,14 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 prompt = options["prompt"]
                 width, height = options["width"], options["height"]
                 divisor = max(1, math.gcd(width, height))
-                aspect_ratio = f"{width // divisor}:{height // divisor}"
+                exact_ratio = f"{width // divisor}:{height // divisor}"
+                # Online providers accept only a fixed set of aspect ratios.
+                aspect_ratio = nearest_aspect_ratio(width, height)
+                if aspect_ratio != exact_ratio:
+                    self.log(
+                        f"   [i] {width}x{height} ({exact_ratio}) is not offered by the online "
+                        f"providers; using the nearest ratio {aspect_ratio}."
+                    )
                 paths = []
                 for index in range(1, options["count"] + 1):
                     image = generate_online_image(
@@ -2395,8 +2436,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 break 
             try: 
                 fn() 
-            except Exception: 
-                pass 
+            except Exception:
+                traceback.print_exc()  # visible in the console, never silent
         self.after(50, self._process_ui_queue) 
  
     def run_on_ui(self, fn): 
@@ -2680,80 +2721,121 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             f"{t['about_app_env']}: Python {sys.version.split()[0]} | CTk {ctk.__version__}"
         ))
 
-    def load_config(self):
-        if CONFIG_FILE.exists():
-            try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f) 
-                    self.language.set(data.get("language", "English"))
-                    self.ai_provider.set(data.get("ai_provider", "Google Gemini")) 
-                    legacy_key = data.get("api_key", "")
-                    self.api_key.set(legacy_key)
-                    self.google_api_key.set(data.get("google_api_key", legacy_key if self.ai_provider.get() == "Google Gemini" else ""))
-                    self.openai_api_key.set(data.get("openai_api_key", legacy_key if self.ai_provider.get() != "Google Gemini" else ""))
-                    self.stability_api_key.set(data.get("stability_api_key", ""))
-                    self.model_name.set( 
-                        data.get("model_name", DEFAULT_ONLINE_METADATA_MODEL) 
-                    ) 
-                    self.custom_model_name.set(data.get("custom_model_name", "")) 
-                    folder_candidate = data.get("selected_folder", "")
-                    if folder_candidate and os.path.isdir(folder_candidate):
-                        self.selected_folder.set(folder_candidate)
-                    else:
-                        self.selected_folder.set("")
-                    self.compute_engine.set(data.get("compute_engine", "Auto")) 
-                    self.upscale_model.set(data.get("upscale_model", "RealESRGAN_x4plus")) 
-                    self.upscale_multiplier.set(data.get("upscale_multiplier", "2x")) 
-                    self.tile_size.set(data.get("tile_size", "Medium Memory (Tile 256)")) 
-                    self.face_fix_weight.set(data.get("face_fix_weight", 0.97)) 
-                    self.limit_file_size.set(data.get("limit_file_size", True))
-                    self.metadata_mode.set(data.get("metadata_mode", "Online"))
-                    self.offline_metadata_model.set(data.get("offline_metadata_model", next(iter(OFFLINE_METADATA_MODELS))))
-                    self.upscale_mode.set(data.get("upscale_mode", "Offline"))
-                    self.online_upscale_model.set(data.get("online_upscale_model", next(iter(ONLINE_UPSCALE_MODELS))))
-                    self.image_model_source.set(data.get("image_model_source", DEFAULT_MODEL))
-                    self.image_device.set(data.get("image_device", "Auto"))
-                    self.image_output_folder.set(
-                        data.get("image_output_folder") or str(APP_DIR / "generated")
-                    )
-                    self.image_offline_only.set(data.get("image_offline_only", False))
-                    self.image_resolution.set(data.get("image_resolution", "1024 × 1024"))
-                    self.image_steps.set(data.get("image_steps", "25"))
-                    self.image_guidance.set(data.get("image_guidance", "7.0"))
-                    self.image_seed.set(data.get("image_seed", "-1"))
-                    self.image_count.set(data.get("image_count", "1"))
-                    self.image_mode.set(data.get("image_mode", "Offline"))
-                    self.image_online_provider.set(data.get("image_online_provider", "Stability AI"))
-                    self.complete_create_enabled.set(data.get("complete_create_enabled", False))
-                    self.complete_create_mode.set(data.get("complete_create_mode", "Offline"))
-                    self.complete_create_model.set(data.get("complete_create_model", next(iter(OFFLINE_IMAGE_MODELS))))
-                    self.complete_create_prompt.set(data.get("complete_create_prompt", ""))
-                    self.complete_upscale_enabled.set(data.get("complete_upscale_enabled", True))
-                    self.complete_upscale_mode.set(data.get("complete_upscale_mode", "Offline"))
-                    self.complete_upscale_model.set(data.get("complete_upscale_model", "RealESRGAN_x4plus"))
-                    self.complete_metadata_enabled.set(data.get("complete_metadata_enabled", True))
-                    self.complete_metadata_mode.set(data.get("complete_metadata_mode", "Online"))
-                    self.complete_metadata_model.set(data.get("complete_metadata_model", DEFAULT_ONLINE_METADATA_PROFILE))
-            except (OSError, json.JSONDecodeError, KeyError): 
-                pass 
+    def _set_aside_broken_config(self, error):
+        """Keep a copy of an unreadable settings file before it can be overwritten."""
+        backup = CONFIG_FILE.with_name(CONFIG_FILE.name + ".broken")
+        try:
+            shutil.copy2(CONFIG_FILE, backup)
+            print(
+                f"[!] {CONFIG_FILE.name} could not be read ({error}). "
+                f"A copy was saved as {backup.name}; default settings are used.",
+                file=sys.stderr,
+            )
+        except OSError as ex:
+            print(f"[!] {CONFIG_FILE.name} could not be read ({error}) and could not be copied: {ex}", file=sys.stderr)
 
-    def save_config(self, *args): 
-        data = { 
+    def load_config(self):
+        if not CONFIG_FILE.exists():
+            return
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("the top level of the file is not a JSON object")
+        except (OSError, ValueError) as ex:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+            self._set_aside_broken_config(ex)
+            return
+
+        def apply(key, variable, default):
+            """Load one setting; a bad value falls back to the default, never to a crash."""
+            value = data.get(key, default)
+            if value is None or isinstance(value, (dict, list)):
+                value = default
+            try:
+                variable.set(value)
+                variable.get()  # a value of the wrong type only fails when it is read back
+            except (tk.TclError, ValueError, TypeError) as ex:
+                print(f"[!] Ignoring invalid setting '{key}' in {CONFIG_FILE.name}: {ex}", file=sys.stderr)
+                try:
+                    variable.set(default)
+                except (tk.TclError, ValueError, TypeError):
+                    pass
+
+        # While loading, the variable traces must not rewrite the file with a
+        # half-loaded mix of saved values and defaults.
+        self._loading_config = True
+        try:
+            apply("language", self.language, "English")
+            apply("ai_provider", self.ai_provider, "Google Gemini")
+            provider_is_gemini = self.ai_provider.get() == "Google Gemini"
+            legacy_key = data.get("api_key", "")
+            if not isinstance(legacy_key, str):
+                legacy_key = ""
+            self.api_key.set(legacy_key)
+            apply("google_api_key", self.google_api_key, legacy_key if provider_is_gemini else "")
+            apply("openai_api_key", self.openai_api_key, "" if provider_is_gemini else legacy_key)
+            apply("stability_api_key", self.stability_api_key, "")
+            apply("model_name", self.model_name, DEFAULT_ONLINE_METADATA_MODEL)
+            apply("custom_model_name", self.custom_model_name, "")
+            folder_candidate = data.get("selected_folder", "")
+            if isinstance(folder_candidate, str) and folder_candidate and os.path.isdir(folder_candidate):
+                self.selected_folder.set(folder_candidate)
+            else:
+                self.selected_folder.set("")
+            apply("compute_engine", self.compute_engine, "Auto")
+            apply("upscale_model", self.upscale_model, "RealESRGAN_x4plus")
+            apply("upscale_multiplier", self.upscale_multiplier, "2x")
+            apply("tile_size", self.tile_size, "Medium Memory (Tile 256)")
+            apply("face_fix_weight", self.face_fix_weight, 0.97)
+            apply("limit_file_size", self.limit_file_size, True)
+            apply("metadata_mode", self.metadata_mode, "Online")
+            apply("offline_metadata_model", self.offline_metadata_model, next(iter(OFFLINE_METADATA_MODELS)))
+            apply("upscale_mode", self.upscale_mode, "Offline")
+            apply("online_upscale_model", self.online_upscale_model, next(iter(ONLINE_UPSCALE_MODELS)))
+            apply("image_model_source", self.image_model_source, DEFAULT_MODEL)
+            apply("image_device", self.image_device, "Auto")
+            output_folder = data.get("image_output_folder")
+            self.image_output_folder.set(
+                output_folder if isinstance(output_folder, str) and output_folder else str(APP_DIR / "generated")
+            )
+            apply("image_offline_only", self.image_offline_only, False)
+            apply("image_resolution", self.image_resolution, "1024 × 1024")
+            apply("image_steps", self.image_steps, "25")
+            apply("image_guidance", self.image_guidance, "7.0")
+            apply("image_seed", self.image_seed, "-1")
+            apply("image_count", self.image_count, "1")
+            apply("image_mode", self.image_mode, "Offline")
+            apply("image_online_provider", self.image_online_provider, "Stability AI")
+            apply("complete_create_enabled", self.complete_create_enabled, False)
+            apply("complete_create_mode", self.complete_create_mode, "Offline")
+            apply("complete_create_model", self.complete_create_model, next(iter(OFFLINE_IMAGE_MODELS)))
+            apply("complete_create_prompt", self.complete_create_prompt, "")
+            apply("complete_upscale_enabled", self.complete_upscale_enabled, True)
+            apply("complete_upscale_mode", self.complete_upscale_mode, "Offline")
+            apply("complete_upscale_model", self.complete_upscale_model, "RealESRGAN_x4plus")
+            apply("complete_metadata_enabled", self.complete_metadata_enabled, True)
+            apply("complete_metadata_mode", self.complete_metadata_mode, "Online")
+            apply("complete_metadata_model", self.complete_metadata_model, DEFAULT_ONLINE_METADATA_PROFILE)
+        finally:
+            self._loading_config = False
+
+    def _config_snapshot(self):
+        return {
             "language": self.language.get(),
-            "ai_provider": self.ai_provider.get(), 
-            "api_key": self.api_key.get(), 
+            "ai_provider": self.ai_provider.get(),
+            "api_key": self.api_key.get(),
             "google_api_key": self.google_api_key.get(),
             "openai_api_key": self.openai_api_key.get(),
             "stability_api_key": self.stability_api_key.get(),
-            "model_name": self.model_name.get(), 
-            "custom_model_name": self.custom_model_name.get(), 
-            "selected_folder": self.selected_folder.get(), 
-            "compute_engine": self.compute_engine.get(), 
-            "upscale_model": self.upscale_model.get(), 
-            "upscale_multiplier": self.upscale_multiplier.get(), 
-            "tile_size": self.tile_size.get(), 
-            "face_fix_weight": self.face_fix_weight.get(), 
-            "limit_file_size": self.limit_file_size.get(), 
+            "model_name": self.model_name.get(),
+            "custom_model_name": self.custom_model_name.get(),
+            "selected_folder": self.selected_folder.get(),
+            "compute_engine": self.compute_engine.get(),
+            "upscale_model": self.upscale_model.get(),
+            "upscale_multiplier": self.upscale_multiplier.get(),
+            "tile_size": self.tile_size.get(),
+            "face_fix_weight": self.face_fix_weight.get(),
+            "limit_file_size": self.limit_file_size.get(),
             "metadata_mode": self.metadata_mode.get(),
             "offline_metadata_model": self.offline_metadata_model.get(),
             "upscale_mode": self.upscale_mode.get(),
@@ -2779,10 +2861,17 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "complete_metadata_enabled": self.complete_metadata_enabled.get(),
             "complete_metadata_mode": self.complete_metadata_mode.get(),
             "complete_metadata_model": self.complete_metadata_model.get(),
-        } 
+        }
+
+    def save_config(self, *args):
+        if self._loading_config:
+            return
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+            data = self._config_snapshot()
+        except (tk.TclError, ValueError):
+            return  # a field holds half-typed text; keep the last good file as it is
+        try:
+            write_json_atomic(CONFIG_FILE, data)
         except OSError:
             pass
 
@@ -2811,7 +2900,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "provider": self.ai_provider.get(),
             "model": self.model_name.get(),
             "custom_model": self.custom_model_name.get().strip(),
-            "compute_engine": self.compute_engine.get(),
+            # The Czech UI stores "Automaticky"; the worker must see the English label.
+            "compute_engine": canonical_compute_engine(self.compute_engine.get()),
             "upscale_model": self.upscale_model.get(),
             "upscale_multiplier": self.upscale_multiplier.get(),
             "tile_size": self.tile_size.get(),
@@ -3036,7 +3126,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     half=use_half, 
                     device=target_device, 
                 ) 
-                face_enhancer = GFPGANer( 
+                # Strength 0 means "no face restoration": skip loading GFPGAN entirely.
+                face_enhancer = None if options["face_fix_weight"] <= 0 else GFPGANer( 
                     model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth", 
                     upscale=1, 
                     arch="clean", 
@@ -3230,12 +3321,16 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
                             if face_enhancer is not None:
                                 try:
-                                    _, _, output_bgr = face_enhancer.enhance(
+                                    _, _, restored_bgr = face_enhancer.enhance(
                                         output_bgr,
                                         has_aligned=False,
                                         only_center_face=False,
                                         paste_back=True,
                                         weight=face_fix_weight,
+                                    )
+                                    # GFPGAN v1.4 ignores `weight`; apply the strength here.
+                                    output_bgr = blend_face_restoration(
+                                        output_bgr, restored_bgr, face_fix_weight
                                     )
                                 except Exception as face_error:
                                     if torch.cuda.is_available():
@@ -3250,12 +3345,15 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                                                 channel_multiplier=2,
                                                 device="cpu",
                                             )
-                                            _, _, output_bgr = cpu_face_enhancer.enhance(
+                                            _, _, restored_bgr = cpu_face_enhancer.enhance(
                                                 output_bgr,
                                                 has_aligned=False,
                                                 only_center_face=False,
                                                 paste_back=True,
                                                 weight=face_fix_weight,
+                                            )
+                                            output_bgr = blend_face_restoration(
+                                                output_bgr, restored_bgr, face_fix_weight
                                             )
                                             self.log("   [OK] Face Fix successfully completed on CPU.")
                                         except Exception as cpu_error:
@@ -3340,7 +3438,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         ) 
  
         if provider == "Google Gemini": 
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}" 
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            # Send the key in a header: a key in the URL ends up in error messages and logs.
+            gemini_headers = {"x-goog-api-key": api_key} 
             payload = { 
                 "contents": [ 
                     { 
@@ -3359,7 +3459,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             } 
             for attempt in range(5): 
                 try: 
-                    response = requests.post(endpoint, json=payload, timeout=40) 
+                    response = requests.post(endpoint, headers=gemini_headers, json=payload, timeout=40) 
                     if response.status_code == 200: 
                         data = response.json() 
                         candidates = data.get("candidates") or [] 
@@ -3478,23 +3578,23 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
     def reset_ui(self, success=False): 
         mode_status = { 
-            "1": ("Upscale mode", ("#d5e8f7", "#1e3a5f")), 
-            "2": ("Metadata mode", ("#e8dff5", "#2d2440")), 
-            "3": ("Complete mode", ("#d5f0e0", "#1e3d2f")), 
+            "1": ("status_upscale", ("#d5e8f7", "#1e3a5f")), 
+            "2": ("status_metadata", ("#e8dff5", "#2d2440")), 
+            "3": ("status_complete", ("#d5f0e0", "#1e3d2f")), 
         } 
 
         def _do(): 
             self.processing = False 
             self.start_btn.configure( 
-                state="normal", text="START ACTION", fg_color=ACCENT_GREEN 
+                state="normal", text=self.t("btn_start_action"), fg_color=ACCENT_GREEN 
             ) 
             if success: 
-                self.status_badge.configure(text="Done", fg_color=("#d5f5e3", "#1e4d33")) 
+                self.status_badge.configure(text=self.t("status_done"), fg_color=("#d5f5e3", "#1e4d33")) 
             elif self.current_mode in mode_status: 
-                text, color = mode_status[self.current_mode] 
-                self.status_badge.configure(text=text, fg_color=color) 
+                key, color = mode_status[self.current_mode] 
+                self.status_badge.configure(text=self.t(key), fg_color=color) 
             else: 
-                self.status_badge.configure(text="Ready", fg_color=("gray85", "gray25")) 
+                self.status_badge.configure(text=self.t("status_ready"), fg_color=("gray85", "gray25")) 
         self.run_on_ui(_do) 
  
     def start_photo_trends_thread(self): 
@@ -3566,7 +3666,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         ) 
  
         if provider == "Google Gemini": 
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{final_model}:generateContent?key={api_key}" 
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{final_model}:generateContent"
+            # Send the key in a header: a key in the URL ends up in error messages and logs.
+            gemini_headers = {"x-goog-api-key": api_key} 
             payload = {"contents": [{"parts": [{"text": prompt}]}]} 
         else: 
             endpoint = "https://api.openai.com/v1/chat/completions" 
@@ -3578,7 +3680,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             try: 
                 self.set_photo_progress(0.3 + (attempt * 0.1)) 
                 if provider == "Google Gemini": 
-                    response = requests.post(endpoint, json=payload, timeout=60) 
+                    response = requests.post(endpoint, headers=gemini_headers, json=payload, timeout=60) 
                     if response.status_code == 200: 
                         data = response.json() 
                         candidates = data.get("candidates") or [] 
@@ -3619,50 +3721,40 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 self.log(f"[!] Trends request failed (attempt {attempt + 1}/3): {ex}") 
                 time.sleep(3) 
  
-        def _populate_table(): 
-            if success and json_data: 
-                self.set_photo_progress(0.8) 
-                try: 
-                    cleaned_json = json_data.strip() 
-                    if cleaned_json.startswith("```"): 
-                        cleaned_json = ( 
-                            cleaned_json.replace("```json", "") 
-                            .replace("```", "") 
-                            .strip() 
-                        ) 
- 
-                    parsed_rows = json.loads(cleaned_json) 
-                    self.trends_empty_hint.grid_remove()
-                    for row in parsed_rows: 
-                        self.tree.insert( 
-                            "", 
-                            "end", 
-                            values=(row.get("platform", ""), row.get("phrase", "")), 
-                        ) 
-                except (json.JSONDecodeError, TypeError): 
-                    self.tree.insert( 
-                        "", 
-                        "end", 
-                        values=( 
-                            "Data error" if self.language.get() == "English" else "Chyba dat", 
-                            "AI sent invalid format. Try scanning the market again." if self.language.get() == "English" else "AI vrátila neplatný formát. Zkuste skenovat znovu.", 
-                        ), 
-                    ) 
-            elif not success: 
-                self.tree.insert( 
-                    "", 
-                    "end", 
-                    values=(
-                        "API error" if self.language.get() == "English" else "Chyba API", 
-                        "Could not fetch trends. Check API key and model." if self.language.get() == "English" else "Nepodařilo se načíst trendy. Zkontrolujte API klíč a model.",
-                    ), 
-                ) 
- 
-            self.set_photo_progress(1.0) 
-            self.processing = False 
-            self.running_trends = False 
-            self.photo_start_btn.configure(state="normal", text=self.t("btn_scan_market")) 
-            self.set_status(self.t("status_trends"), ("#d5e3f7", "#1a2f4a")) 
+        def _populate_table():
+            try:
+                if success and json_data:
+                    self.set_photo_progress(0.8)
+                    rows = parse_trend_rows(json_data)
+                    if rows:
+                        self.trends_empty_hint.grid_remove()
+                        for platform, phrase in rows:
+                            self.tree.insert("", "end", values=(platform, phrase))
+                    else:
+                        self.tree.insert(
+                            "",
+                            "end",
+                            values=(
+                                "Data error" if self.language.get() == "English" else "Chyba dat",
+                                "AI sent invalid format. Try scanning the market again." if self.language.get() == "English" else "AI vrátila neplatný formát. Zkuste skenovat znovu.",
+                            ),
+                        )
+                elif not success:
+                    self.tree.insert(
+                        "",
+                        "end",
+                        values=(
+                            "API error" if self.language.get() == "English" else "Chyba API",
+                            "Could not fetch trends. Check API key and model." if self.language.get() == "English" else "Nepodařilo se načíst trendy. Zkontrolujte API klíč a model.",
+                        ),
+                    )
+            finally:
+                # Always unlock the interface, even if filling the table failed.
+                self.set_photo_progress(1.0)
+                self.processing = False
+                self.running_trends = False
+                self.photo_start_btn.configure(state="normal", text=self.t("btn_scan_market"))
+                self.set_status(self.t("status_trends"), ("#d5e3f7", "#1a2f4a"))
 
         self.run_on_ui(_populate_table) 
  

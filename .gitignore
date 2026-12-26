@@ -26,6 +26,11 @@ wheels/
 # Sensitive Configuration & API Keys
 # ===============================
 stock_ai_config.json
+stock_ai_config.json.*
+.stock_ai_config.json.*
+
+# First-run marker created by the launchers
+.microstockforge-*-ready
 
 # ===============================
 # Heavy ML / AI Model Weights (>100MB limit on GitHub)
