@@ -2,19 +2,21 @@
 import re
 import shutil
 import tempfile
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
-from batch_queue import BatchQueue, clean_metadata, fingerprint
+from batch_queue import BatchQueue, clean_metadata, fingerprint, same_source, source_signature
+from embedded_metadata import AmbiguousIPTCError
 from microstock_utils import IMAGE_EXTENSIONS, library_image_files, publish_new_file, read_embedded_metadata
 from version import APP_VERSION
 
 
-def embedded_fields(source):
-    try:
-        exif, iptc, xmp = read_embedded_metadata(source)
-    except (OSError, RuntimeError, ValueError):
-        return {}
+INSPECTION_VERSION = 4
+
+
+def embedded_fields(source, *, legacy_iptc=False, iptc_charset=None):
+    exif, iptc, xmp = read_embedded_metadata(source, legacy_iptc=legacy_iptc, require_stock_charset=True,
+                                             iptc_charset=iptc_charset)
 
     def value(key, fallback, xp):
         for field in (xmp.get(key), iptc.get(fallback), exif.get(xp)):
@@ -37,7 +39,10 @@ def embedded_fields(source):
 
 def _link_signature(path):
     try:
-        return fingerprint(path)
+        if not path.is_file():
+            return []
+        signature = source_signature(path)
+        return [*signature["fingerprint"], signature["source_sha256"]]
     except (OSError, RuntimeError):
         return []
 
@@ -53,15 +58,26 @@ def _link_issues(job, links):
         aliases = by_target.get(source, [])
         issues.append((aliases[0] if aliases else None, source, record))
         archived_targets.add(source)
-    dismissed = {(Path(orig), tuple(sig)) for orig, sig in job.data.get("dismissed_links", [])
-                 if isinstance(orig, str) and isinstance(sig, list)}
-    imported = ({(Path(row["link_origin"]), tuple(row["link_signature"])) for row in job.data["items"]
-                 if row.get("link_origin") and "link_signature" in row} | dismissed)
+    known = defaultdict(list)
+    for origin, saved in job.data.get("dismissed_links", []):
+        if isinstance(origin, str) and isinstance(saved, list):
+            known[Path(origin)].append((saved, None))
+    for row in job.data["items"]:
+        if row.get("link_origin") and isinstance(row.get("link_signature"), list):
+            known[Path(row["link_origin"])].append((row["link_signature"], row.get("source_sha256")))
     for target, aliases in by_target.items():
         if target in archived_targets:
             continue
-        signature = tuple(_link_signature(target))
-        if (target, signature) not in imported:
+        # Do not open an external file until the user has imported or dismissed it.
+        signature = _link_signature(target) if target in known else []
+        for saved, local_hash in known[target]:
+            if len(saved) == 2 and signature[:2] == saved:
+                # Upgrade legacy size/time records. Imported copies also give us
+                # independent evidence of the original bytes at the first scan.
+                saved.append(local_hash or signature[2])
+            if saved == signature or (len(saved) == len(signature) == 3 and saved[2] == signature[2]):
+                break
+        else:
             issues.append((aliases[0], target, None))
     return issues
 
@@ -98,8 +114,8 @@ def import_link_copy(job, issue, replacement=None):
         source = candidate.resolve(strict=True)
         if not source.is_file() or source.suffix.lower() not in IMAGE_EXTENSIONS:
             raise ValueError("Vyberte soubor s obrázkem. / Choose an image file.")
-        signature = fingerprint(source)
-        if replacement is None and record and record["fingerprint"] != signature:
+        signature = source_signature(source)
+        if replacement is None and record and not same_source(record, signature):
             raise ValueError("Původní obrázek se změnil. Vyberte náhradní soubor. / The original changed. Choose a replacement.")
         updated = BatchQueue(job.path, job.snapshot())
         existing_local = (
@@ -112,14 +128,14 @@ def import_link_copy(job, issue, replacement=None):
         target = None
         created_copy = False
         try:
-            if existing_local is not None and existing_local["fingerprint"] == signature:
+            if existing_local is not None and same_source(existing_local, signature):
                 target = source
                 row = existing_local
             else:
                 with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as stream:
                     staged = Path(stream.name)
                 shutil.copy2(source, staged)
-                if fingerprint(source) != signature:
+                if fingerprint(source) != signature["fingerprint"] or not same_source(signature, source_signature(staged)):
                     raise OSError("Obrázek se během kopírování změnil. / Image changed while copying.")
                 index = 1
                 while True:
@@ -133,13 +149,15 @@ def import_link_copy(job, issue, replacement=None):
                         index += 1
                 updated.add_files([target])
                 row = updated.data["items"][-1]
-            row.update(link_origin=str(origin), link_signature=_link_signature(origin))
+            origin_signature = ([*signature["fingerprint"], signature["source_sha256"]]
+                                if source == origin else _link_signature(origin))
+            row.update(link_origin=str(origin), link_signature=origin_signature)
             if record:
                 updated.data["unavailable_link_items"].remove(record)
                 if record.get("draft") or record.get("metadata"):
                     draft = record.get("draft")
                     row.update(draft=draft, metadata=None if draft else record["metadata"],
-                               done=not draft, status="draft" if draft else "review", inspected=2,
+                               done=not draft, status="draft" if draft else "review", inspected=INSPECTION_VERSION,
                                manual=True, metadata_revision=updated._next_metadata_revision(row))
             updated.save()
         except Exception:
@@ -154,10 +172,33 @@ def import_link_copy(job, issue, replacement=None):
         return target
 
 
-def open_library(folder, extensions):
+def _inspect_fields(job, item):
+    previous_import = item.get("inspected")
+    saved = item.get("draft") or item.get("metadata")
+    if previous_import == 2 and saved:
+        # 3.0.3 marked embedded text as manual too. Correct it only when
+        # the entire saved record matches that version's original import.
+        if str(saved).isascii() or embedded_fields(item["source"], legacy_iptc=True) != saved:
+            return
+    elif item.get("metadata") or item.get("manual") or (item.get("draft") and not previous_import):
+        return
+    fields = embedded_fields(item["source"], iptc_charset=item.get("iptc_charset"))
+    if not fields or (previous_import == 2 and fields == saved):
+        return
+    try:
+        metadata = clean_metadata(**fields)
+    except ValueError:
+        item.update(draft=fields, metadata=None, done=False, status="draft")
+    else:
+        item.update(metadata=metadata, draft=None, done=True, status="review", manual=True,
+                    metadata_revision=job._next_metadata_revision(item))
+
+
+def open_library(folder, extensions, *, iptc_choice=None):
     folder = Path(folder).resolve()
     links = {}
-    files = library_image_files(folder, extensions, external_links=links)
+    scan_errors = []
+    files = library_image_files(folder, extensions, external_links=links, scan_errors=scan_errors)
     path = folder / ".microstockforge-v3" / "workspace.json"
     if path.exists():
         job = BatchQueue.load(path, recover_external_sources=True)
@@ -168,48 +209,70 @@ def open_library(folder, extensions):
     # A replaced source is a new photograph, even when the name is unchanged.
     originals = job.data["items"]
     stored_names = {item["source"] for item in originals}
-    current = {str(p): fingerprint(p) for p in files}
-
-    def rename_key(source, signature):
-        return Path(source).name.casefold(), tuple(signature)
-
-    missing = Counter(rename_key(item["source"], item["fingerprint"]) for item in originals
-                      if item["source"] not in current)
+    current = {}
+    job.scan_errors = scan_errors
+    for photo in files:
+        try:
+            current[str(photo)] = source_signature(photo)
+        except OSError as exc:
+            # Keep previous revisions in inactive_items until we can verify
+            # the bytes. A locked photo must not block other files or inherit edits.
+            job.scan_errors.append((photo.name, str(exc)))
+    missing = defaultdict(set)
+    for source in stored_names - current.keys():
+        missing[source.casefold()].add(source)
     added = defaultdict(list)
     for source in current.keys() - stored_names:
-        added[rename_key(source, current[source])].append(source)
+        added[source.casefold()].append(source)
 
     retained = []
+    inactive = []
+    matched = set()
     for item in originals:
         source = item["source"]
         if source not in current:
-            key = rename_key(source, item["fingerprint"])
-            if missing[key] == 1 and len(added[key]) == 1:
+            key = source.casefold()
+            if len(missing[key]) == 1 and len(added[key]) == 1:
                 source = added[key][0]
-        if current.get(source) == item["fingerprint"]:
-            item["source"] = source
+        if source in current and source not in matched and same_source(item, current[source]):
+            item.update(source=source, **current[source])
+            if item.pop("source_error", None) == item.get("error"):
+                item["error"] = ""
             retained.append(item)
+            matched.add(source)
+        else:
+            inactive.append(item)
     job.data["items"] = retained
-    job.add_files(files)
+    job.data["inactive_items"] = inactive
+    job.add_files(current, signatures=current)
+    if iptc_choice is not None:
+        ident, charset = iptc_choice
+        if charset not in {"cp1250", "cp1252"}:
+            raise ValueError("Invalid IPTC charset")
+        selected = next((row for row in job.data["items"] if row["id"] == ident), None)
+        if selected is None:
+            raise ValueError("Fotografie se změnila. Obnovte knihovnu. / Photo changed. Refresh the library.")
+        selected.update(iptc_charset=charset, ambiguous_iptc=False, error="")
     for item in job.data["items"]:
-        if item.get("inspected") == 2:
+        # Version 3 cached read failures as empty scans. Recheck empty rows
+        # once, but never refresh those that already have a saved text.
+        if item.get("inspected") == INSPECTION_VERSION or (
+                item.get("inspected") == 3 and (item.get("metadata") or item.get("draft"))):
             continue
-        previous_import = item.get("inspected")
-        item["inspected"] = 2
-        # Re-read empty fields and incomplete automatic imports from 3.0.0.
-        # Explicit edits, including intentionally empty drafts, take precedence.
-        if item.get("metadata") or item.get("manual") or (item.get("draft") and not previous_import):
-            continue
-        fields = embedded_fields(item["source"])
-        if fields:
-            try:
-                metadata = clean_metadata(**fields)
-            except ValueError:
-                item["draft"] = fields
-            else:
-                item.update(metadata=metadata, draft=None, done=True, status="review", manual=True,
-                            metadata_revision=job._next_metadata_revision(item))
-    order = {str(p.resolve()): n for n, p in enumerate(files)}
+        if item.pop("inspection_error", None) == item.get("error"):
+            item["error"] = ""
+        try:
+            _inspect_fields(job, item)
+        except AmbiguousIPTCError as exc:
+            item.update(ambiguous_iptc=True, error=str(exc))
+        except (OSError, RuntimeError, ValueError, ZeroDivisionError) as exc:
+            item.update(inspection_error=str(exc), error=str(exc))
+            job.scan_errors.append((Path(item["source"]).name, str(exc)))
+        else:
+            if item.pop("ambiguous_iptc", False):
+                item["error"] = ""
+            item["inspected"] = INSPECTION_VERSION
+    order = {source: n for n, source in enumerate(current)}
     job.data["items"].sort(key=lambda i: order[i["source"]])
     job.link_issues = _link_issues(job, links)
     job.save()
@@ -225,6 +288,9 @@ def edit_fields(job, ids, changes):
             if item["id"] not in ids:
                 updated.append(item)
                 continue
+            if item.get("ambiguous_iptc"):
+                raise ValueError(f"{Path(item['source']).name} · Nejdřív zvolte kódování IPTC. / "
+                                 "Choose the IPTC encoding first.")
             fields = dict(item.get("draft") or item.get("metadata") or
                           {"title": "", "description": "", "keywords": []}, **changes)
             if isinstance(fields["keywords"], str):
@@ -237,8 +303,10 @@ def edit_fields(job, ids, changes):
                         seen.add(word.casefold())
             if len(fields["title"]) > 70 or len(fields["description"]) > 250 or len(fields["keywords"]) > 50:
                 raise ValueError("Maximum 70 / 250 / 50")
-            row = dict(item, error="", manual=True, shared_metadata=False,
+            row = dict(item, error="", manual=True, shared_metadata=False, ambiguous_iptc=False,
+                       inspected=INSPECTION_VERSION,
                        metadata_revision=job._next_metadata_revision(item))
+            row.pop("inspection_error", None)
             if fields["title"].strip() and fields["keywords"]:
                 row.update(metadata=clean_metadata(**fields), done=True, status="review", draft=None)
             else:

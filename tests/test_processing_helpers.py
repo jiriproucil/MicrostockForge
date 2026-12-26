@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -88,6 +89,21 @@ class FaceRestorationBlendTests(unittest.TestCase):
 
 
 class StabilityUpscaleTests(unittest.TestCase):
+    def test_stop_with_delivered_image_keeps_fast_and_creative_results(self):
+        for mode in ("fast", "creative", "conservative"):
+            with self.subTest(mode=mode):
+                stop = threading.Event()
+                def delivered(*args, **kwargs):
+                    stop.set()
+                    return FakeResponse(content=_jpeg_bytes((9, 7)), content_type="image/jpeg")
+                def submit(*args, **kwargs):
+                    return FakeResponse(json_data={"id": "id"}) if mode == "creative" else delivered()
+                with patch("requests.post", side_effect=submit), patch("requests.get", side_effect=delivered) as get:
+                    result = stability_upscale(Image.new("RGB", (4, 4)), api_key="test", model_choice=mode,
+                                               stop_event=stop)
+                self.assertEqual(result.size, (9, 7))
+                self.assertEqual(get.call_count, int(mode == "creative"))
+
     def _run(self, mode, post_response, get_responses=(), image_size=(8, 8)):
         calls = {"post": [], "get": []}
         pending = list(get_responses)

@@ -130,6 +130,7 @@ class StudioPatchTests(unittest.TestCase):
         old = dict(job.data["items"][0], id="old", source=str(external), output=str(external),
                    fingerprint=[external.stat().st_size, external.stat().st_mtime_ns],
                    draft={"title": "Archived edit", "description": "", "keywords": []})
+        old.pop("source_sha256")  # Old workspaces only recorded size and timestamp.
         job.data["items"].append(old)
         job.save()
         job = open_library(self.folder, {".jpg"})

@@ -35,9 +35,7 @@ if [ ! -x "venv/bin/python" ]; then
   echo "Creating a private MicrostockForge environment..."
   "$PYTHON_CMD" -m venv venv || exit 1
 fi
-if [ ! -f ".microstockforge-3-runtime-ready" ]; then
-  "venv/bin/python" install_dependencies.py || exit 1
-fi
+"venv/bin/python" install_dependencies.py --ensure || exit 1
 
 "venv/bin/python" metadata_runtime.py || exit 1
 exec "venv/bin/python" app.py

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from PIL import Image
 
-from ai_backends import OfflineMetadataGenerator
+from ai_backends import APIError, OfflineMetadataGenerator, safe_api_error
 from microstock_utils import ImageLimitError
 from offline_image_generator import DeviceUnavailableError, OfflineImageGenerator, choose_device
 
@@ -40,6 +40,7 @@ class WorkflowTests(unittest.TestCase):
         namespace = dict(
             Path=Path, Image=Image, time=time, FAILED_FILE_RETRY_ROUNDS=3,
             DeviceUnavailableError=DeviceUnavailableError,
+            APIError=APIError, safe_api_error=safe_api_error,
             FAILED_FILE_RETRY_PAUSE=60, OFFLINE_IMAGE_MODELS={},
             recommended_dimensions=lambda _: (512, 512),
             release_accelerator_memory=gc.collect,

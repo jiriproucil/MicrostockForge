@@ -19,6 +19,7 @@ import app
 from microstock_utils import read_embedded_metadata, write_embedded_metadata
 from studio_library import open_library
 from batch_queue import fingerprint
+from embedded_metadata import run_tool
 
 
 class TestStudio(app.FinalStockAIEnhancerApp):
@@ -190,6 +191,64 @@ def check_link_recovery(window, folder):
     assert len(list((library / "JPG-v3").glob("*.csv"))) == 2
 
 
+def check_async_previews(window):
+    workspace = window.workspace
+    tree = workspace.tree
+    first, second = tree.get_children()[:2]
+    wait(window, lambda: not tree.requests and not tree.previews)
+    ui_thread = threading.get_ident()
+    release = threading.Event()
+    started = threading.Event()
+    real_preview = tree.preview_image
+
+    def decode(path, size):
+        assert threading.get_ident() != ui_thread
+        if Path(path).name == Path(workspace.rows[first]["source"]).name:
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("Preview blocked the interface")
+            return Image.new("RGB", (4, 4), "red")
+        return real_preview(path, size)
+
+    with patch.object(tree, "preview_image", side_effect=decode):
+        try:
+            workspace.show_preview()
+            wait(window, started.is_set)
+            workspace.open_preview()
+            popup, = [w for w in window.winfo_children() if isinstance(w, app.ctk.CTkToplevel)]
+            popup.destroy()
+            tree.selection_set(second)
+            wait(window, lambda: workspace.edit_ids == (second,))
+        finally:
+            release.set()
+        wait(window, lambda: not tree.previews)
+        assert workspace.preview_photo.cget("light_image").size != (4, 4)
+    # Restore the real decoder before requesting the photo used in release screenshots.
+    tree.selection_set(first)
+    wait(window, lambda: workspace.edit_ids == (first,) and not tree.previews)
+    assert workspace.preview_photo.cget("light_image").size != (4, 4)
+
+
+def check_charset_choice(window, folder):
+    library = folder.parent / "IPTC"
+    library.mkdir()
+    photo = library / "old.jpg"
+    Image.new("RGB", (20, 20)).save(photo)
+    run_tool(["-overwrite_original", "-charset", "IPTC=Latin2", "-IPTC:ObjectName=Plzeň", "-IPTC:Keywords=city",
+              str(photo)])
+    w = window.workspace
+    w.open_folder(library)
+    wait(window, lambda: not w.loading and w.charset_btn.winfo_ismapped())
+    w.charset_btn.invoke()
+    window.update()
+    dialog = window.grab_current()
+    choose = next(widget for widget in dialog.winfo_children() if isinstance(widget, app.ctk.CTkButton)
+                  and widget.cget("text") == "Windows-1250")
+    choose.invoke()
+    wait(window, lambda: not w.loading and w.fields[0].get() == "Plzeň")
+    assert not w.charset_btn.winfo_ismapped()
+
+
 def check_filtered_and_partial_export(window, folder):
     library = folder.parent / "Export selection"
     library.mkdir()
@@ -286,6 +345,7 @@ def main():
                 w.open_folder(folder)
                 wait(window, lambda: not w.loading and bool(w.edit_ids))
                 assert len(w.rows) == 8
+                check_async_previews(window)
                 assert w.fields[0].get() == "Espresso in a white cup", w.fields[0].get()
                 if args.preview:
                     args.preview.mkdir(parents=True, exist_ok=True)
@@ -320,9 +380,14 @@ def main():
                 assert w.edit_ids == (ids[0],)
                 w.tree.selection_set(ids[:2])
                 window.update()
+                assert w.mixed_fields == {0, 1, 2}
+                w.fields[2].insert("1.0", "accidental replacement")
+                assert w.values()[2] == "" and not w.dirty
+                w.replace_boxes[1].toggle()
                 w.fields[1].insert("1.0", "Shared description")
                 w.save_btn.invoke()
                 assert w.rows[ids[0]]["metadata"]["title"] == "Espresso in a white cup"
+                assert w.rows[ids[0]]["metadata"]["keywords"][0] == "espresso"
                 assert w.rows[ids[1]]["draft"]["description"] == "Shared description"
                 w.tree.selection_set(ids[:1])
                 window.update()
@@ -416,6 +481,7 @@ def main():
                 check_ai_controls(window, folder)
                 window.language.set("English" if english else "Čeština")
                 check_link_recovery(window, folder)
+                check_charset_choice(window, folder)
                 check_filtered_and_partial_export(window, folder)
                 assert not errors, errors
             print("PASS: folder, editor, partial batch changes, drafts, filter, export, selection-scoped AI, navigation, language"

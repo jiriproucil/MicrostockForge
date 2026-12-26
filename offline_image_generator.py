@@ -7,10 +7,12 @@ an actionable installation error when Diffusers is not installed yet.
 from __future__ import annotations
 
 import re
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
-from microstock_utils import release_accelerator_memory, save_stock_jpeg
+from microstock_utils import publish_unique, release_accelerator_memory, save_stock_jpeg
 
 
 DEFAULT_MODEL = "stabilityai/stable-diffusion-xl-base-1.0"
@@ -100,10 +102,43 @@ def unique_output_path(output_dir: str | Path, prompt: str, index: int = 1) -> P
     suffix = f"_{index:02d}" if index > 1 else ""
     candidate = folder / f"{stamp}_{stem}{suffix}.jpg"
     counter = 2
-    while candidate.exists():
+    while os.path.lexists(candidate):
         candidate = folder / f"{stamp}_{stem}{suffix}_{counter}.jpg"
         counter += 1
     return candidate
+
+
+def check_generation_directory(output_dir):
+    """Test actual file creation before submitting a billable request."""
+    if not str(output_dir).strip():
+        raise ValueError("Choose an output folder. / Vyberte výstupní složku.")
+    folder = Path(output_dir).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".write-check-"):
+        pass
+
+
+def save_generated_image(image, output_dir, prompt, index=1, *, online=False):
+    """Publish a complete file exclusively. Rescue a paid result on a late I/O error."""
+    def save(folder):
+        target = unique_output_path(folder, prompt, index)
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".generate-") as work:
+            staged = Path(work) / "image.jpg"
+            save_stock_jpeg(image, staged)
+            return publish_unique(staged, target)
+
+    try:
+        return save(output_dir)
+    except OSError as exc:
+        if not online:
+            raise
+        # Stop ordering further images and tell the user where to copy this one.
+        recovery = Path(tempfile.mkdtemp(prefix="MicrostockForge-"))
+        saved = save(recovery)
+        raise OSError(
+            f"Cannot save in the selected folder. Copy the recovered image from {saved} / "
+            f"Do vybrané složky nelze zapisovat. Zkopírujte zachráněný obrázek z {saved} ({exc})"
+        ) from exc
 
 
 class OfflineImageGenerator:
@@ -373,8 +408,7 @@ class OfflineImageGenerator:
                 raise
             check_stop()
             image = result.images[0].convert("RGB")
-            target = unique_output_path(output_dir, prompt, index)
-            save_stock_jpeg(image, target)
+            target = save_generated_image(image, output_dir, prompt, index)
             paths.append(target)
             if progress:
                 progress(index / count, str(target))

@@ -11,13 +11,101 @@ from unittest.mock import Mock
 from PIL import Image, ImageCms
 
 from app import FinalStockAIEnhancerApp as Studio
-from embedded_metadata import read_embedded_metadata, run_tool
+from embedded_metadata import read_embedded_metadata, run_tool, stock_tags, write_embedded_metadata
 from gallery_ui import ThumbnailGallery
 from microstock_utils import IMAGE_EXTENSIONS
 from studio_library import edit_fields, open_library
 
 
 class MetadataExportTests(unittest.TestCase):
+    def test_windows_1250_import_migration_and_utf8_export(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "legacy.jpg"
+            Image.new("RGB", (20, 20)).save(path)
+            run_tool(["-overwrite_original", "-charset", "IPTC=Latin2", "-IPTC:By-line=Jiří Novák",
+                      "-IPTC:City=Plzeň", "-IPTC:ObjectName=Příliš žluťoučký kůň", "-IPTC:Keywords=kůň", str(path)])
+            original = path.read_bytes()
+            job = open_library(work, IMAGE_EXTENSIONS)
+            item, = job.data["items"]
+            correct = item["metadata"]
+            self.assertEqual(correct["title"], "Příliš žluťoučký kůň")
+            legacy = read_embedded_metadata(path, legacy_iptc=True)[1]
+            old = dict(correct, title=legacy["Iptc.Application2.ObjectName"], keywords=[legacy["Iptc.Application2.Keywords"]])
+            self.assertNotEqual(old, correct)
+            item.update(metadata=old, inspected=2)
+            job.save()
+            job = open_library(work, IMAGE_EXTENSIONS)
+            self.assertEqual(job.data["items"][0]["metadata"], correct)
+            item = job.data["items"][0]
+            item.update(metadata=dict(old, title="Ruční úprava"), inspected=2)
+            job.save()
+            job = open_library(work, IMAGE_EXTENSIONS)
+            self.assertEqual(job.data["items"][0]["metadata"]["title"], "Ruční úprava")
+            edit_fields(job, [item["id"]], {"keywords": "kůň"})
+            job.export()
+            out = job.data["items"][0]["output"]
+            iptc = read_embedded_metadata(out)[1]
+            self.assertEqual(iptc["Iptc.Application2.By-line"], "Jiří Novák")
+            self.assertEqual(iptc["Iptc.Application2.City"], "Plzeň")
+            self.assertIn(b"UTF8", run_tool(["-s3", "-IPTC:CodedCharacterSet", out]))
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_ambiguous_author_survives_ascii_edits_and_explicit_charset(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "western.jpg"
+            Image.new("RGB", (20, 20)).save(path)
+            run_tool(["-overwrite_original", "-charset", "IPTC=Latin", "-IPTC:By-line=Søren", str(path)])
+            write_embedded_metadata(path, **stock_tags("Sea", "", ["sea"]))
+            self.assertEqual(read_embedded_metadata(path)[1]["Iptc.Application2.By-line"], "Søren")
+            before = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Windows-1252"):
+                write_embedded_metadata(path, **stock_tags("Řeka", "", ["voda"]))
+            self.assertEqual(path.read_bytes(), before)
+            write_embedded_metadata(path, **stock_tags("Řeka", "", ["voda"]), iptc_charset="cp1252")
+            self.assertEqual(read_embedded_metadata(path)[1]["Iptc.Application2.By-line"], "Søren")
+
+    def test_charset_choice_is_saved_for_only_the_selected_photo(self):
+        with tempfile.TemporaryDirectory() as work:
+            for name in ("east.jpg", "west.jpg"):
+                path = Path(work) / name
+                Image.new("RGB", (20, 20)).save(path)
+                run_tool(["-overwrite_original", "-charset", "IPTC=Latin", "-IPTC:ObjectName=Plzeò",
+                          "-IPTC:Keywords=city", str(path)])
+            east, west = open_library(work, IMAGE_EXTENSIONS).data["items"]
+            self.assertTrue(east["ambiguous_iptc"] and west["ambiguous_iptc"])
+            self.assertFalse(east["metadata"])
+            open_library(work, IMAGE_EXTENSIONS, iptc_choice=(east["id"], "cp1250"))
+            job = open_library(work, IMAGE_EXTENSIONS)
+            east, west = job.data["items"]
+            self.assertEqual(east["metadata"]["title"], "Plzeň")
+            self.assertTrue(west["ambiguous_iptc"])
+            job.export([east["id"]])
+            self.assertEqual(read_embedded_metadata(east["output"])[1]["Iptc.Application2.ObjectName"], "Plzeň")
+
+    def test_cmyk_jpeg_in_the_studio_queue_and_existing_export(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "scan.jpg"
+            exif = Image.Exif()
+            exif[315] = "Studio"
+            Image.new("CMYK", (25, 30), (0, 255, 255, 0)).save(source, exif=exif)
+            original = source.read_bytes()
+            worker = SimpleNamespace(log=Mock(), load_image_path=Image.open)
+            gui_copy = Studio.gui_process_image_ai(worker, source, False, None, None)
+            job = open_library(work, IMAGE_EXTENSIONS)
+            ident = job.data["items"][0]["id"]
+            edit_fields(job, [ident], {"title": "Scan", "keywords": "red"})
+            job.export()
+            output = Path(job.data["items"][0]["output"])
+            for path in (gui_copy, output):
+                with Image.open(path) as img:
+                    self.assertEqual((img.mode, img.size, img.getexif()[315]), ("RGB", (25, 30), "Studio"))
+                    self.assertGreater(img.getpixel((1, 1))[0], 240)
+            output.write_bytes(original)  # Previous versions made a byte-for-byte CMYK copy.
+            job.export()
+            with Image.open(output) as img:
+                self.assertEqual(img.mode, "RGB")
+            self.assertEqual(source.read_bytes(), original)
+
     def test_jpeg_and_rotated_heic_with_czech_metadata_and_one_bad_file(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work) / "Česká příroda"

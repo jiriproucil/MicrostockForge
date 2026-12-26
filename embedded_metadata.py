@@ -3,6 +3,7 @@ from fractions import Fraction
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -52,38 +53,77 @@ def _tag(key):
 _REVERSE_NAMES = {_tag(key): key for key in _NAMES}
 
 
-def _legacy_iptc_charset(record):
-    # Older cameras commonly wrote Latin-1/Windows-1252; v3.0.2 wrote
-    # unmarked UTF-8. Reconstruct the original text octets from ExifTool's
-    # documented default and prefer UTF-8 only when they form valid UTF-8.
-    if "IPTC:CodedCharacterSet" in record:
-        return None
-    non_ascii = False
+class AmbiguousIPTCError(ValueError):
+    def __init__(self, raw):
+        sample = next(line for line in raw.splitlines() if _ambiguous_octets(line))
+        super().__init__("Zvolte kódování IPTC v editoru. / Choose the IPTC encoding in the editor.\n"
+                         f"Windows-1250: {sample.decode('cp1250', 'replace')[:100]}\n"
+                         f"Windows-1252: {sample.decode('cp1252', 'replace')[:100]}")
+
+
+def _ambiguous_octets(raw):
+    return raw.decode("cp1252", "replace") != raw.decode("cp1250", "replace")
+
+
+def _iptc_octets(record):
+    raw_values = []
     for tag, values in record.items():
         if not tag.startswith("IPTC:"):
             continue
         for value in (values if isinstance(values, list) else [values]):
             if isinstance(value, str) and not value.isascii():
-                try:
-                    raw = b"".join(ch.encode("cp1252") if not 128 <= ord(ch) <= 159
-                                   else bytes([ord(ch)]) for ch in value)
-                    raw.decode("utf-8")
-                except UnicodeError:
-                    return "Latin"
-                non_ascii = True
-    return "UTF8" if non_ascii else "Latin"
+                raw_values.append(b"".join(bytes([ord(ch)]) if 128 <= ord(ch) <= 159 else ch.encode("cp1252")
+                                           for ch in value))
+    return b"\n".join(raw_values)
 
 
-def _read_record(path, tags):
+def _legacy_iptc_charset(record, charset=None):
+    if "IPTC:CodedCharacterSet" in record:
+        return None
+    raw = _iptc_octets(record)
+    if not raw:
+        return "Latin"
+    try:
+        raw.decode("utf-8")
+        return "UTF8"
+    except UnicodeDecodeError:
+        pass
+    if charset in {"cp1250", "cp1252"}:
+        return "Latin2" if charset == "cp1250" else "Latin"
+    western = raw.decode("cp1252", "replace")
+    central = raw.decode("cp1250", "replace")
+    if western == central or "\ufffd" in central:
+        return "Latin"
+    # A lone ø/ř or ò/ň is ambiguous. Look for characteristic Czech
+    # spellings across all the fields before converting the whole dataset.
+    lower = central.casefold()
+    if "\ufffd" in western or (len(set(lower) & set("čďěňřťů")) >= 2
+                              and re.search(r"pří|[řč]í|[bmpv]ě|ů[ňž]|oučk", lower)):
+        return "Latin2"
+    return "ambiguous"
+
+
+def _read_record(path, tags, *, legacy_iptc=False, require_stock_charset=False, iptc_charset=None):
     args = ["-j", "-G1", "-n", "-a", "-struct", "-api", "StructFormat=JSONQ", *tags, str(path)]
     record, = json.loads(run_tool(args))
-    if _legacy_iptc_charset(record) == "UTF8":
-        record, = json.loads(run_tool(["-charset", "IPTC=UTF8", *args]))
+    encoding = _legacy_iptc_charset(record, iptc_charset)
+    if encoding == "UTF8" or (encoding == "Latin2" and not legacy_iptc):
+        record, = json.loads(run_tool(["-charset", "IPTC=" + encoding, *args]))
+    elif encoding == "ambiguous" and require_stock_charset and not legacy_iptc:
+        for field, preferred in (("ObjectName", "Title"), ("Caption-Abstract", "Description"), ("Keywords", "Subject")):
+            xmp = "XMP-dc:" + preferred
+            if any(value for k, value in record.items() if k == xmp or k.startswith(xmp + "-")):
+                continue
+            tag = "IPTC:" + field
+            raw = _iptc_octets({tag: record.get(tag)})
+            if _ambiguous_octets(raw):
+                raise AmbiguousIPTCError(raw)
     return record
 
 
-def read_embedded_metadata(image_path):
-    record = _read_record(Path(image_path).resolve(), ["-EXIF:all", "-IPTC:all", "-XMP:all"])
+def read_embedded_metadata(image_path, *, legacy_iptc=False, require_stock_charset=False, iptc_charset=None):
+    record = _read_record(Path(image_path).resolve(), ["-EXIF:all", "-IPTC:all", "-XMP:all"],
+                          legacy_iptc=legacy_iptc, require_stock_charset=require_stock_charset, iptc_charset=iptc_charset)
     exif, iptc, xmp = {}, {}, {}
     for tag, value in record.items():
         group, _, name = tag.partition(":")
@@ -107,6 +147,11 @@ def read_embedded_metadata(image_path):
     return exif, iptc, xmp
 
 
+def iptc_text(value):
+    """Fit ObjectName or one keyword in 64 UTF-8 bytes at a character boundary."""
+    return value.encode("utf-8")[:64].decode("utf-8", "ignore")
+
+
 def stock_tags(title, description, keywords):
     """The nine user-facing tags written by both reviewed and AI exports."""
     return {
@@ -118,11 +163,38 @@ def stock_tags(title, description, keywords):
     }
 
 
+def _prepare_iptc_update(staged, values, charset):
+    original, = json.loads(run_tool(["-j", "-G1", "-IPTC:all", str(staged)]))
+    utf8 = ["-IPTC:CodedCharacterSet=UTF8"]
+    if original.get("IPTC:CodedCharacterSet") == "UTF8" or not any(k.startswith("IPTC:") for k in original):
+        return utf8
+    encoding = _legacy_iptc_charset(original, charset)
+    if encoding == "ambiguous":
+        untouched = _iptc_octets({k: v for k, v in original.items() if k not in values})
+        if _ambiguous_octets(untouched):
+            fields = [str(word) for k, field in values.items() if k.startswith("IPTC:")
+                      for word in (field if isinstance(field, list) else [field])]
+            try:
+                if all(v.encode("cp1250") == v.encode("cp1252") for v in fields):
+                    return ["-charset", "IPTC=Latin"]
+            except UnicodeEncodeError:
+                pass
+            raise AmbiguousIPTCError(untouched)
+        encoding = "Latin"
+    # Convert the dataset before replacing stock fields, so ExifTool does
+    # not append the original keywords to the incoming list.
+    run_tool(["-overwrite_original", "-charset", "IPTC=" + (encoding or "Latin"),
+              "-tagsFromFile", "@", "-IPTC:all", *utf8, str(staged)])
+    return utf8
+
+
 def write_embedded_metadata(image_path, *, exif_data=None, iptc_data=None,
-                            xmp_data=None, max_jpeg_bytes=None):
+                            xmp_data=None, max_jpeg_bytes=None, prepare_copy=shutil.copyfile, iptc_charset=None,
+                            before_replace=None):
     """Update named fields on a private copy, then publish the complete file."""
     target = Path(image_path).resolve()
     values = {}
+    verify_keywords = False
     for group in (exif_data, iptc_data, xmp_data):
         for key, value in (group or {}).items():
             tag = _tag(key)
@@ -133,27 +205,35 @@ def write_embedded_metadata(image_path, *, exif_data=None, iptc_data=None,
             if key.endswith((".XResolution", ".YResolution")):
                 value = float(Fraction(str(value)))
             if key == "Iptc.Application2.ObjectName":
-                value = value.encode("utf-8")[:64].decode("utf-8", "ignore")
+                value = iptc_text(value)
+            if key == "Iptc.Application2.Keywords":
+                words = [value] if isinstance(value, str) else list(value)
+                value = [iptc_text(word) for word in words]
+                verify_keywords = value != words
             values[tag] = value
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".metadata-") as work:
         staged = Path(work) / ("image" + target.suffix)
-        shutil.copyfile(target, staged)
+        prepare_copy(target, staged)
         if values:
             changes = Path(work) / "fields.json"
             changes.write_text(json.dumps([{"SourceFile": "*", **values}], ensure_ascii=False), encoding="utf-8")
             args = ["-overwrite_original", "-n"]
             if iptc_data:
-                original, = json.loads(run_tool(["-j", "-G1", "-IPTC:all", str(staged)]))
-                encoding = _legacy_iptc_charset(original)
-                if any(k.startswith("IPTC:") for k in original) and original.get("IPTC:CodedCharacterSet") != "UTF8":
-                    # Convert the whole dataset before replacing stock fields.
-                    # Separate commands avoid ExifTool appending the old keywords.
-                    run_tool(["-overwrite_original", "-charset", "IPTC=" + (encoding or "Latin"),
-                              "-tagsFromFile", "@", "-IPTC:all", "-IPTC:CodedCharacterSet=UTF8", str(staged)])
-                args += ["-IPTC:CodedCharacterSet=UTF8"]
+                args += _prepare_iptc_update(staged, values, iptc_charset)
             run_tool([*args, "-json=" + str(changes), str(staged)])
         if max_jpeg_bytes and staged.stat().st_size > max_jpeg_bytes:
             staged.write_bytes(limit_jpeg_bytes(staged.read_bytes(), max_jpeg_bytes))
+        if verify_keywords:
+            written = _read_record(staged, ["-IPTC:CodedCharacterSet", "-IPTC:Keywords", "-XMP-dc:Subject"])
+            for tag in ("IPTC:Keywords", "XMP-dc:Subject"):
+                if tag in values:
+                    actual = written.get(tag)
+                    expected = values[tag]
+                    expected = [expected] if isinstance(expected, str) else list(expected)
+                    if (actual if isinstance(actual, list) else [actual]) != expected:
+                        raise ValueError(f"{tag} · Chyba ověření klíčových slov. / Keyword verification failed.")
+        if before_replace is not None:
+            before_replace(target)
         os.replace(staged, target)
 
 

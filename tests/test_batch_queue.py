@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from PIL import Image
 
 from batch_queue import BatchQueue, clean_metadata
 from microstock_utils import parse_metadata_response, publish_new_file, safe_output_path
@@ -18,7 +19,7 @@ class BatchTests(unittest.TestCase):
         self.folder = Path(self.tmp.name)
         self.files = [self.folder / "a.jpg", self.folder / "b.jpg"]
         for path in self.files:
-            path.write_bytes(b"source")
+            Image.new("RGB", (16, 12), "blue").save(path)
         self.job = BatchQueue.create(self.folder, {"mode": "2", "google_api_key": "secret"}, self.files)
 
     def completed(self):
@@ -232,6 +233,7 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(all(i["metadata"]["keywords"] == ["new", "keywords"] for i in items))
 
     def test_export_uses_reviewed_values_and_does_not_overwrite_old_csv(self):
+        source_bytes = self.files[0].read_bytes()
         states = self.completed()
         self.job.edit([states[0]["id"]], "Edited title", "Edited description", "priority, subject")
         with patch("batch_queue.write_embedded_metadata") as writer:
@@ -241,7 +243,7 @@ class BatchTests(unittest.TestCase):
         self.assertIn("Edited title", first[0].read_text())
         self.assertTrue(set(first).isdisjoint(second))
         self.assertTrue(all(p.exists() for p in first + second))
-        self.assertEqual(self.files[0].read_bytes(), b"source")
+        self.assertEqual(self.files[0].read_bytes(), source_bytes)
 
     def test_failed_jpg_write_publishes_no_csv_and_retains_review(self):
         self.completed()
@@ -463,6 +465,196 @@ class BatchTests(unittest.TestCase):
         self.assertIsNone(copy["output"])
         self.assertTrue(enlarged["done"])
         self.assertTrue(enlarged["output"].is_file())
+
+    def test_workspace_reupscale_stop_failure_and_retry_keep_the_last_export(self):
+        fixture, job, prepared, _ = self.worker_fixture()
+        ident = job.data["items"][0]["id"]
+        fixture.options.update(_workspace=True, _selected=[ident])
+        fixture.app.process_worker(fixture.options)
+        first = BatchQueue.load(job.path)
+        with patch("batch_queue.write_embedded_metadata"):
+            first.export([ident])
+        original = first.data["items"][0]
+        previous = Path(original["output"])
+        fixture.options["upscale_multiplier"] = "4x"
+        fixture.raise_at = "load"
+        fixture.app.process_worker(fixture.options)
+        fixture.raise_at = None
+        prepare = fixture.app.gui_process_image_ai
+        def stop(*args, **kwargs):
+            fixture.app.stop_event.set()
+            raise InterruptedError()
+        for action in ("failed", "stopped"):
+            if action == "stopped":
+                fixture.app.gui_process_image_ai = stop
+                fixture.app.process_worker(fixture.options)
+            saved = BatchQueue.load(job.path)
+            row = saved.data["items"][0]
+            for key in ("done", "status", "metadata", "output", "upscale_profile"):
+                self.assertEqual(row[key], original[key])
+            with patch("batch_queue.write_embedded_metadata"):
+                self.assertEqual(len(saved.export([ident])), 2)
+        fixture.app.stop_event.clear()
+        fixture.app.gui_process_image_ai = prepare
+        fixture.app.process_worker(fixture.options)
+        fixture.app.process_worker(fixture.options)
+        new = BatchQueue.load(job.path).data["items"][0]
+        self.assertEqual(prepared, ["a.jpg", "a.jpg"])
+        self.assertEqual(new["upscale_profile"][2], 4)
+        self.assertNotEqual(new["output"], str(previous))
+        self.assertTrue(previous.is_file())
+
+    def test_stopping_first_upscale_keeps_manual_text_exportable(self):
+        fixture, job, prepared, _ = self.worker_fixture()
+        job.path = job.path.with_name("workspace.json")
+        ident = job.data["items"][0]["id"]
+        job.edit([ident], "Hand written", "Details", ["blue"])
+        fixture.options.update(_workspace=True, _selected=[ident], _batch_path=str(job.path))
+        fixture.stop_at = "load"
+        fixture.app.process_worker(fixture.options)
+        saved = BatchQueue.load(job.path)
+        self.assertEqual(prepared, [])
+        self.assertTrue(saved.data["items"][0]["done"])
+        with patch("batch_queue.write_embedded_metadata"):
+            self.assertIn("Hand written", saved.export([ident])[0].read_text())
+
+    def test_replaced_source_never_reaches_preparation_or_analysis(self):
+        fixture, job, prepared, analyzed = self.worker_fixture()
+        job.path = job.path.with_name("workspace.json")
+        job.save()
+        fixture.options.update(_workspace=True, _batch_path=str(job.path))
+        original = fixture.app.gui_process_image_ai
+        sentinel = self.files[0].read_bytes()
+
+        def substitute(source, *args, **kwargs):
+            self.assertNotEqual(source, self.files[0])
+            self.files[0].write_bytes(b"new first")
+            self.files[1].write_bytes(b"new second")
+            self.assertEqual(source.read_bytes(), sentinel)
+            return original(source, *args, **kwargs)
+
+        fixture.app.gui_process_image_ai = substitute
+        fixture.app.process_worker(fixture.options)
+        self.assertEqual(prepared, ["a.jpg"])
+        self.assertEqual(analyzed, ["a.jpg"])
+        self.assertIn("Source changed", BatchQueue.load(job.path).data["items"][1]["error"])
+
+    def test_workspace_missing_upscale_preserves_ai_text_without_silent_downscale(self):
+        fixture, job, prepared, analyzed = self.worker_fixture()
+        job.path = job.path.with_name("workspace.json")
+        job.save()
+        ident = job.data["items"][0]["id"]
+        fixture.options.update(_workspace=True, _batch_path=str(job.path), _selected=[ident])
+        fixture.app.process_worker(fixture.options)
+        previous = BatchQueue.load(job.path).data["items"][0]
+        Path(previous["output"]).unlink()
+        restored = BatchQueue.load(job.path)
+        self.assertEqual(restored.data["items"][0]["metadata"], previous["metadata"])
+        with self.assertRaisesRegex(FileNotFoundError, "Upscaled JPEG"):
+            restored.export([ident])
+        fixture.app.process_worker(fixture.options)
+        self.assertEqual(prepared, ["a.jpg", "a.jpg"])
+        self.assertEqual(analyzed, ["a.jpg"])
+        current = BatchQueue.load(job.path).data["items"][0]
+        self.assertEqual(current["metadata_revision"], previous["metadata_revision"])
+
+    def test_workspace_reserves_missing_names_and_recovers_copies(self):
+        other = self.folder / "a.png"
+        Image.new("RGB", (16, 12), "red").save(other)
+        self.job.path = self.job.path.with_name("workspace.json")
+        self.job.add_files([other])
+        blue, _, red = self.job.data["items"]
+        self.job.edit([blue["id"]], "Blue", "", ["blue"])
+        self.job.edit([red["id"]], "Red", "", ["red"])
+        with patch("batch_queue.write_embedded_metadata"):
+            self.job.export([blue["id"]])
+            Path(blue["output"]).unlink()
+            self.job.export([red["id"]])
+            self.assertNotEqual(blue["output"], red["output"])
+            job = BatchQueue.load(self.job.path)
+            self.assertEqual(job.data["items"][0]["status"], "review")
+            job.export()
+            self.assertEqual(job.exported_count, 2)
+            for row, channel in zip(job.data["items"][::2], [2, 0]):
+                with Image.open(row["output"]) as image:
+                    self.assertGreater(image.getpixel((0, 0))[channel], 240)
+
+    def test_workspace_refuses_replaced_output_and_preserves_foreign_file(self):
+        self.job.path = self.job.path.with_name("workspace.json")
+        row = self.job.data["items"][0]
+        self.job.edit([row["id"]], "Blue", "", ["blue"])
+        with patch("batch_queue.write_embedded_metadata"):
+            self.job.export()
+            previous = Path(row["output"])
+            previous.write_bytes(b"someone else's image")
+            with self.assertRaisesRegex(ValueError, "JPEG changed"):
+                with self.job.verified_output(row):
+                    self.fail("A foreign image was accepted for AI analysis")
+            self.job.export()
+            self.assertNotEqual(previous, Path(row["output"]))
+            self.assertEqual(previous.read_bytes(), b"someone else's image")
+
+    def test_workspace_checks_directory_before_publication_and_detaches_unsafe_paths(self):
+        self.job.path = self.job.path.with_name("workspace.json")
+        row = self.job.data["items"][0]
+        self.job.edit([row["id"]], "Safe title", "", ["blue"])
+        destination = self.folder.resolve() / "JPG-v3"
+        elsewhere = self.folder.resolve() / "elsewhere"
+        resolve = Path.resolve
+
+        def redirect(path, *args, **kwargs):
+            if path == destination or path.parent == destination:
+                return elsewhere / path.relative_to(destination)
+            return resolve(path, *args, **kwargs)
+
+        prepare = Mock()
+        with patch.object(Path, "resolve", redirect):
+            with self.assertRaisesRegex(ValueError, "redirected"):
+                self.job.export([row["id"]], prepare)
+            prepare.assert_not_called()
+            self.assertFalse(destination.exists())
+            self.job.update(row, output=destination / "old.jpg", target=destination / "old.jpg")
+            reopened = BatchQueue.load(self.job.path).data["items"][0]
+            self.assertIsNone(reopened["output"])
+            self.assertEqual(reopened["metadata"]["title"], "Safe title")
+
+    def test_csv_failed_after_writing_jpeg_keeps_current_hash_and_review(self):
+        self.job.path = self.job.path.with_name("workspace.json")
+        row = self.job.data["items"][0]
+        self.job.edit([row["id"]], "Safe title", "", ["blue"])
+        def write(path, **kwargs):
+            kwargs["before_replace"](path)
+            path.write_bytes(b"tagged image")
+        with patch("batch_queue.write_embedded_metadata", side_effect=write), \
+                patch("batch_queue.write_stock_csv_files", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "1 JPEG saved"):
+                self.job.export()
+        recovered = BatchQueue.load(self.job.path)
+        item = recovered.data["items"][0]
+        self.assertEqual(item["status"], "review")
+        self.assertFalse(recovered.data["exports"])
+        with recovered.verified_output(item) as snapshot:
+            self.assertEqual(snapshot.read_bytes(), b"tagged image")
+
+    def test_old_online_profile_ignores_only_offline_controls(self):
+        state = self.completed()[0]
+        profile = ["Online", "Stable Fast Upscale", 2, 0.75, True]
+        self.job.update(state, output_kind="upscaled", upscale_profile=profile)
+        for limit, prepared in [(True, True), (False, False)]:
+            candidate = ["Online", "Stable Fast Upscale", None, None, limit]
+            item, = self.job.states([state["id"]], require_upscale=True, upscale_profile=candidate)
+            self.assertEqual(item["done"], prepared)
+
+    def test_publication_checkpoints_the_completed_online_order(self):
+        state = self.job.states()[0]
+        profile = ["Online", "Stable Creative Upscale", None, None, True]
+        self.job.update(state, stability_job={"id": "test", "model": profile[1],
+                                              "source_sha256": state["source_sha256"]})
+        self.job.prepare_output(state, lambda src, dest: dest.write_bytes(b"finished"),
+                                upscale=True, upscale_profile=profile)
+        item = BatchQueue.load(self.job.path).data["items"][0]
+        self.assertIsNone(item.get("stability_job"))
+        self.assertEqual(Path(item["output"]).read_bytes(), b"finished")
 
     def test_latest_can_pick_the_newest_batch_of_one_mode(self):
         complete = BatchQueue.create(self.folder, {"mode": "3"}, self.files)

@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import math
+import re
 import time
 from pathlib import Path
 
@@ -217,6 +218,46 @@ class OfflineMetadataGenerator:
         return answer.strip()
 
 
+class APIError(RuntimeError):
+    """Public error message with explicit retry and batch authorization policy."""
+
+    def __init__(self, message, *, retryable=False, authorization=False):
+        super().__init__(message)
+        self.retryable = retryable
+        self.authorization = authorization
+
+
+def validate_api_key(key):
+    # requests.InvalidHeader includes the entire header value in its message.
+    if not isinstance(key, str) or not re.fullmatch(r"[!-~]+", key):
+        raise APIError("Invalid API key. Check Settings. / Neplatný API klíč. Zkontrolujte Nastavení.",
+                       authorization=True)
+
+
+def safe_api_error(error, *keys):
+    """Keep raw HTTP details (which can echo headers) out of logs and workspaces."""
+    from requests.exceptions import RequestException
+    if isinstance(error, RequestException):
+        return f"HTTP request failed / Chyba HTTP požadavku ({type(error).__name__})"
+    text = str(error)
+    for key in keys:
+        if isinstance(key, str) and key.strip():
+            text = text.replace(key.strip(), "[redacted]")
+    return re.sub(r"(?i)(authorization|x-goog-api-key|bearer)\b[^\r\n]*", r"\1 [redacted]", text)
+
+
+def check_api_response(response, provider):
+    status = response.status_code
+    if status < 400:
+        return
+    authorization = status in (401, 403)
+    retryable = status in (408, 425, 429) or 500 <= status < 600
+    # Raw response bodies may include the request, API key, or private input.
+    detail = " Check API key and permissions. / Zkontrolujte API klíč a oprávnění." if authorization else ""
+    raise APIError(f"{provider} API error {status}.{detail}", retryable=retryable,
+                   authorization=authorization)
+
+
 def generate_online_image(
     *, provider: str, model_choice: str, api_key: str, prompt: str,
     aspect_ratio: str = "1:1", output_size: str = "1K", timeout: int = 180,
@@ -224,6 +265,9 @@ def generate_online_image(
     """Generate one image through Stability, OpenAI, or Gemini REST APIs."""
     if not api_key:
         raise ValueError(f"Missing {provider} API key.")
+    validate_api_key(api_key)
+    if provider not in ONLINE_IMAGE_MODELS:
+        raise ValueError("Unknown image provider. / Neznámý poskytovatel obrázků.")
     import requests
     model = _resolve(ONLINE_IMAGE_MODELS.get(provider, {}), model_choice)
     aspect_ratio = _normalize_aspect_ratio(aspect_ratio)
@@ -235,7 +279,7 @@ def generate_online_image(
             json={"model": model, "prompt": prompt, "size": _openai_size(aspect_ratio), "output_format": "jpeg"},
             timeout=timeout,
         )
-        _raise_api_error(response, "OpenAI")
+        check_api_response(response, "OpenAI")
         raw = base64.b64decode(response.json()["data"][0]["b64_json"])
         return Image.open(io.BytesIO(raw)).convert("RGB")
 
@@ -250,7 +294,7 @@ def generate_online_image(
             },
             timeout=timeout,
         )
-        _raise_api_error(response, "Gemini")
+        check_api_response(response, "Gemini")
         payload = response.json()
         encoded = _find_base64_image(payload)
         return Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
@@ -266,20 +310,21 @@ def generate_online_image(
         data={"prompt": prompt, "aspect_ratio": aspect_ratio, "output_format": "jpeg"},
         timeout=timeout,
     )
-    _raise_api_error(response, "Stability AI")
+    check_api_response(response, "Stability AI")
     return Image.open(io.BytesIO(response.content)).convert("RGB")
 
 
 def stability_upscale(
     image: Image.Image, *, api_key: str, model_choice: str,
     prompt: str = "Preserve the original image faithfully with natural fine detail.",
-    timeout: int = 360, stop_event=None,
+    timeout: int = 360, stop_event=None, generation_id=None, save_job=None,
 ) -> Image.Image:
     """Upscale an image with Stability AI Fast, Conservative, or Creative."""
-    if not api_key:
-        raise ValueError("Missing Stability AI API key.")
+    validate_api_key(api_key)
     import requests
     mode = _resolve(ONLINE_UPSCALE_MODELS, model_choice)
+    if generation_id is not None:
+        return _poll_stability(generation_id, api_key, timeout, stop_event, save_job)
     width, height = image.size
     if mode in {"fast", "creative"} and width * height > STABILITY_SMALL_INPUT_MAX_PIXELS:
         raise ImageLimitError(
@@ -296,14 +341,20 @@ def stability_upscale(
         data["prompt"] = prompt
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError("Upscale stopped.")
-    response = interruptible_request(
-        stop_event, requests.post, f"https://api.stability.ai/v2beta/stable-image/upscale/{mode}",
+    # A missing POST reply is ambiguous. Record that fact before sending and
+    # wait for an accepted Creative job's ID even if STOP arrives meanwhile.
+    if save_job:
+        save_job({"confirm": True})
+    response = requests.post(
+        f"https://api.stability.ai/v2beta/stable-image/upscale/{mode}",
         headers=headers,
         files={"image": ("image.jpg", source.getvalue(), "image/jpeg")},
         data=data,
         timeout=timeout,
     )
-    _raise_api_error(response, "Stability AI")
+    if save_job and 400 <= response.status_code < 500 and response.status_code != 408:
+        save_job(None)  # Submission was explicitly rejected.
+    check_api_response(response, "Stability AI")
     if mode == "fast":
         return Image.open(io.BytesIO(response.content)).convert("RGB")
 
@@ -317,8 +368,17 @@ def stability_upscale(
     if isinstance(encoded, str) and encoded:
         return Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
     generation_id = payload.get("id") if isinstance(payload, dict) else None
-    if not generation_id:
-        raise RuntimeError("Stability AI returned neither an image nor a generation ID.")
+    if not isinstance(generation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", generation_id):
+        raise APIError("Stability AI returned neither an image nor a valid generation ID.")
+    if save_job:
+        save_job({"id": generation_id})
+    return _poll_stability(generation_id, api_key, timeout, stop_event, save_job)
+
+
+def _poll_stability(generation_id, api_key, timeout, stop_event, save_job):
+    import requests
+    if not isinstance(generation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", generation_id):
+        raise APIError("Invalid Stability AI result ID.")
     result_url = f"https://api.stability.ai/v2beta/results/{generation_id}"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -329,23 +389,17 @@ def stability_upscale(
             headers={"Authorization": f"Bearer {api_key}", "Accept": "image/*"},
             timeout=60,
         )
-        if stop_event is not None and stop_event.is_set():
-            raise InterruptedError("Upscale stopped.")
         if result.status_code == 202:
             if stop_event is None:
                 time.sleep(5)
             else:
                 stop_event.wait(5)
             continue
-        _raise_api_error(result, "Stability AI")
+        if save_job and result.status_code in (404, 410):
+            save_job({"id": generation_id, "confirm": True})
+        check_api_response(result, "Stability AI")
         return Image.open(io.BytesIO(result.content)).convert("RGB")
     raise TimeoutError("Stability AI upscale timed out.")
-
-
-def _raise_api_error(response, provider: str):
-    if response.status_code >= 400:
-        detail = response.text[:500]
-        raise RuntimeError(f"{provider} API error {response.status_code}: {detail}")
 
 
 def _find_base64_image(payload) -> str:

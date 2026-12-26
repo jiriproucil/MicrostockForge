@@ -96,3 +96,5 @@ Thumbs.db
 
 .metadata-tools/
 !tests/fixtures/*.heic
+
+/audit-20??-??-??/

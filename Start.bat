@@ -30,10 +30,8 @@ if not exist "venv\Scripts\python.exe" (
 )
 
 :runtime
-if not exist ".microstockforge-3-runtime-ready" (
-  "venv\Scripts\python.exe" install_dependencies.py
-  if errorlevel 1 goto :failed
-)
+"venv\Scripts\python.exe" install_dependencies.py --ensure
+if errorlevel 1 goto :failed
 
 "venv\Scripts\python.exe" metadata_runtime.py
 if errorlevel 1 goto :failed

@@ -26,12 +26,10 @@ if [ ! -x "venv/bin/python" ]; then
   }
 fi
 
-if [ ! -f ".microstockforge-3-runtime-ready" ]; then
-  "venv/bin/python" install_dependencies.py || {
-    read -r -p "Setup failed. Press Enter to close..."
-    exit 1
-  }
-fi
+"venv/bin/python" install_dependencies.py --ensure || {
+  read -r -p "Setup failed. Press Enter to close..."
+  exit 1
+}
 
 "venv/bin/python" metadata_runtime.py || exit 1
 "venv/bin/python" app.py

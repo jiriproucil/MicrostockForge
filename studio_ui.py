@@ -11,6 +11,7 @@ from filelock import FileLock, Timeout
 
 from ai_backends import OFFLINE_IMAGE_MODELS, OFFLINE_METADATA_MODELS, ONLINE_UPSCALE_MODELS
 from batch_queue import export_skip_reason
+from embedded_metadata import iptc_text
 from gallery_ui import ThumbnailGallery
 from studio_library import discard_link_issue, edit_fields, import_link_copy, open_library
 from version import APP_VERSION
@@ -163,12 +164,15 @@ class StudioWorkspace(ctk.CTkFrame):
         self.edit_heading.pack(fill="x", padx=6, pady=(1, 0))
         self.edit_context = label(self.editor, size=12, color=MUTED, wraplength=258)
         self.edit_context.pack(fill="x", padx=6, pady=(0, 7))
+        self.charset_btn = self.btn(self.editor, "Zvolit kódování IPTC…", "Choose IPTC encoding…", self.choose_iptc_charset)
         self.blank_image = ctk.CTkImage(Image.new("RGBA", (1, 1)), size=(1, 1))
         self.preview = ctk.CTkLabel(self.editor, text="", fg_color=INSET, height=115, corner_radius=7)
         self.preview.pack(fill="x", padx=6)
         self.preview.bind("<Button-1>", self.open_preview)
         self.fields = []
         self.counters = []
+        self.mixed_fields = set()
+        self.replace_boxes = []
         for idx, (cs, en) in enumerate((("Název", "Title"), ("Popis", "Description"), ("Klíčová slova", "Keywords"))):
             line = ctk.CTkFrame(self.editor, fg_color="transparent")
             line.pack(fill="x", padx=6, pady=(10, 3))
@@ -176,6 +180,11 @@ class StudioWorkspace(ctk.CTkFrame):
             counter = label(line, size=11, color=MUTED)
             counter.pack(side="right")
             self.counters.append(counter)
+            cs, en = "Různé hodnoty · nahradit všem", "Mixed values · replace for all"
+            replace = ctk.CTkCheckBox(self.editor, text=self.tr(cs, en), font=font(12),
+                                      command=lambda index=idx: self.toggle_replacement(index))
+            self.translations.append((replace, cs, en))
+            self.replace_boxes.append(replace)
             if idx == 0:
                 widget = ctk.CTkEntry(self.editor, height=32, fg_color=INSET, border_color=LINE)
             else:
@@ -251,7 +260,7 @@ class StudioWorkspace(ctk.CTkFrame):
         if self.app.selected_folder.get():
             self.open_folder(self.app.selected_folder.get())
 
-    def open_folder(self, folder, link_import=None, link_discard=None):
+    def open_folder(self, folder, link_import=None, link_discard=None, iptc_choice=None):
         if self.busy or not self.settle_edits(refresh=False):
             return
         from microstock_utils import IMAGE_EXTENSIONS
@@ -267,7 +276,7 @@ class StudioWorkspace(ctk.CTkFrame):
                 if not same:
                     lock_path.parent.mkdir(exist_ok=True)
                     lock.acquire(timeout=0)
-                job = open_library(folder, IMAGE_EXTENSIONS)
+                job = open_library(folder, IMAGE_EXTENSIONS, iptc_choice=iptc_choice)
                 if link_import is not None:
                     import_link_copy(job, *link_import)
                     job = open_library(folder, IMAGE_EXTENSIONS)
@@ -295,6 +304,7 @@ class StudioWorkspace(ctk.CTkFrame):
                 self.loading = False
                 self.edit_ids = ()
                 self.clear_fields()
+                self.show_preview()
                 self.filter_id = 0
                 self.filter.set(self.filter_values[0])
                 self.search.set("")
@@ -303,9 +313,33 @@ class StudioWorkspace(ctk.CTkFrame):
                 self.notice.configure(text="")
                 self.render()
                 if self.tree.get_children():
-                    self.tree.selection_set(self.tree.get_children()[:1])
+                    self.tree.selection_set(iptc_choice[0] if iptc_choice else self.tree.get_children()[:1])
+                if job.scan_errors:
+                    count = len(job.scan_errors)
+                    self.notice.configure(text=self.tr(f"Chyby čtení ({count}) · viz Protokol. Zkuste Obnovit.",
+                                                       f"Read errors ({count}) · see Activity. Try Refresh."))
+                    for name, reason in job.scan_errors:
+                        self.app.log(f"[!] {name} · {reason}")
             self.app.run_on_ui(loaded)
         threading.Thread(target=scan, daemon=True).start()
+
+    def choose_iptc_charset(self):
+        if self.busy or len(self.edit_ids) != 1 or not self.settle_edits():
+            return
+        ident, = self.edit_ids
+        row = self.rows[ident]
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(Path(row["source"]).name)
+        dialog.transient(self.app)
+        label(dialog, row.get("error", ""), wraplength=480, justify="left").pack(padx=16, pady=12)
+
+        def choose(charset):
+            dialog.destroy()
+            self.open_folder(self.app.selected_folder.get(), iptc_choice=(ident, charset))
+
+        for charset in ("1250", "1252"):
+            button(dialog, "Windows-" + charset, lambda c=charset: choose("cp" + c)).pack(side="left", padx=8, pady=8)
+        dialog.grab_set()
 
     def show_link_recovery(self):
         if self.busy or not self.link_issues or not self.settle_edits():
@@ -465,15 +499,31 @@ class StudioWorkspace(ctk.CTkFrame):
 
     @property
     def dirty(self):
-        return bool(self.edit_ids) and self.values() != self.baseline
+        return bool(self.edit_ids) and (self.values() != self.baseline or
+                                        any(self.replace_boxes[i].get() for i in self.mixed_fields))
 
-    def clear_fields(self, values=("", "", "")):
+    def clear_fields(self, values=("", "", ""), mixed=()):
+        self.mixed_fields = set(mixed)
         for idx, (widget, value) in enumerate(zip(self.fields, values)):
+            box = self.replace_boxes[idx]
+            box.deselect()
+            if idx in self.mixed_fields:
+                box.pack(before=widget, anchor="w", padx=6, pady=(0, 3))
+            else:
+                box.pack_forget()
             widget.configure(state="normal")
             start = 0 if idx == 0 else "1.0"
             widget.delete(start, "end")
             widget.insert(start, value)
+            if idx in self.mixed_fields:
+                widget.configure(state="disabled")
         self.baseline = self.values()
+        self.update_counts()
+
+    def toggle_replacement(self, idx):
+        if not self.replace_boxes[idx].get():
+            self.fields[idx].delete(0 if idx == 0 else "1.0", "end")
+        self.controls()
         self.update_counts()
 
     def update_counts(self):
@@ -497,49 +547,70 @@ class StudioWorkspace(ctk.CTkFrame):
             if ids != self.edit_ids or force:
                 self.edit_ids = ids
                 common = []
-                for key in ("title", "description", "keywords"):
-                    vals = [(self.rows[i].get("draft") or self.rows[i].get("metadata") or {}).get(key) for i in ids]
-                    value = vals[0] if vals and all(v == vals[0] for v in vals) else None
+                mixed = set()
+                for idx, key in enumerate(("title", "description", "keywords")):
+                    empty = [] if key == "keywords" else ""
+                    vals = [(self.rows[i].get("draft") or self.rows[i].get("metadata") or {}).get(key) or empty for i in ids]
+                    value = vals[0] if vals else empty
+                    if any(v != value for v in vals):
+                        mixed.add(idx)
+                        value = empty
                     common.append(", ".join(value) if isinstance(value, list) else value or "")
-                self.clear_fields(common)
+                self.clear_fields(common, mixed)
                 self.show_preview()
         if ids and self.tree.anchor_id not in self.tree.rows:
             self.tree.anchor_id = ids[0]
         if ids and self.tree.focused_id not in self.tree.rows:
             self.tree.focused_id = ids[-1]
         self.selection_position = (self.tree.anchor_id, self.tree.focused_id)
+        if len(ids) == 1 and self.rows[ids[0]].get("ambiguous_iptc"):
+            self.charset_btn.pack(before=self.preview, fill="x", padx=6, pady=(0, 5))
+        else:
+            self.charset_btn.pack_forget()
         self.edit_context.configure(text=(Path(self.rows[ids[0]]["source"]).name if len(ids) == 1 else
             self.tr(f"{len(ids)} souborů · uloží se jen změněná pole", f"{len(ids)} files · only changed fields are saved")
             if ids else self.tr("Vyberte fotografii v knihovně.", "Select a photo in the library.")))
+        if len(ids) > 1 and any(self.rows[i].get("ambiguous_iptc") for i in ids):
+            self.edit_context.configure(text=self.tr("U jednotlivých fotek nejdřív zvolte kódování IPTC.",
+                                                     "Choose the IPTC encoding for individual photos first."))
         self.controls()
 
     def show_preview(self):
+        self.tree.cancel_preview(self.preview)
         self.preview.configure(image=self.blank_image, text="")
         if not self.edit_ids:
             return
         item = self.rows[self.edit_ids[0]]
-        try:
-            photo = self.tree.preview_image(item.get("output") or item["source"], (256, 126))
+        def display(future):
+            try:
+                photo = future.result()
+            except Exception:
+                self.preview.configure(text=self.tr("Náhled není dostupný", "Preview unavailable"))
+                return
             self.preview_photo = ctk.CTkImage(photo, size=photo.size)
-            self.preview.configure(image=self.preview_photo)
-        except Exception:
-            self.preview.configure(text=self.tr("Náhled není dostupný", "Preview unavailable"))
+            self.preview.configure(image=self.preview_photo, text="")
+        self.tree.request_preview(self.preview, item.get("output") or item["source"], (256, 126), display)
 
     def open_preview(self, _event=None):
         if not self.edit_ids or self.busy:
             return
         item = self.rows[self.edit_ids[0]]
-        try:
-            size = (min(1100, self.app.winfo_screenwidth() - 100), min(760, self.app.winfo_screenheight() - 140))
-            photo = self.tree.preview_image(item.get("output") or item["source"], size)
-            win = ctk.CTkToplevel(self.app)
-            win.title(Path(item["source"]).name)
-            win.transient(self.app)
+        size = (min(1100, self.app.winfo_screenwidth() - 100), min(760, self.app.winfo_screenheight() - 140))
+        win = ctk.CTkToplevel(self.app)
+        win.title(Path(item["source"]).name)
+        win.transient(self.app)
+        preview = ctk.CTkLabel(win, text=self.tr("Načítám náhled…", "Loading preview…"))
+        preview.pack()
+        win.bind("<Escape>", lambda _e: win.destroy())
+        def display(future):
+            try:
+                photo = future.result()
+            except Exception as exc:
+                preview.configure(text=str(exc))
+                return
             image = ctk.CTkImage(photo, size=photo.size)
-            ctk.CTkLabel(win, text="", image=image).pack()
-            win.bind("<Escape>", lambda _e: win.destroy())
-        except Exception as exc:
-            self.error(exc)
+            preview.configure(text="", image=image)
+        self.tree.request_preview(win, item.get("output") or item["source"], size, display)
 
     def settle_edits(self, *, refresh=True):
         if not self.dirty:
@@ -550,7 +621,7 @@ class StudioWorkspace(ctk.CTkFrame):
             return False
         if answer:
             return self.save_edits(refresh=refresh)
-        self.clear_fields(self.baseline)
+        self.clear_fields(self.baseline, self.mixed_fields)
         return True
 
     def keyboard_save(self):
@@ -562,7 +633,9 @@ class StudioWorkspace(ctk.CTkFrame):
         if self.busy or not self.edit_ids:
             return False
         values = self.values()
-        changes = {k: v for k, v, old in zip(("title", "description", "keywords"), values, self.baseline) if v != old}
+        keys = ("title", "description", "keywords")
+        changes = {key: values[i] for i, key in enumerate(keys)
+                   if (self.replace_boxes[i].get() if i in self.mixed_fields else values[i] != self.baseline[i])}
         if not changes:
             return True
         try:
@@ -570,7 +643,7 @@ class StudioWorkspace(ctk.CTkFrame):
         except Exception as exc:
             self.error(exc)
             return False
-        self.baseline = values
+        self.clear_fields(values, [i for i in self.mixed_fields if keys[i] not in changes])
         self.rows = {i["id"]: i for i in self.app.batch_queue.snapshot()["items"]}
         self.notice.configure(text=self.tr("Úpravy uloženy", "Edits saved"))
         if refresh:
@@ -587,12 +660,15 @@ class StudioWorkspace(ctk.CTkFrame):
         self.reload_btn.configure(state=state(not busy and self.app.batch_queue is not None))
         self.links_btn.configure(state=state(not busy))
         self.all_btn.configure(state=state(not busy and bool(self.rows)))
-        self.save_btn.configure(state=state(not busy and selected))
+        can_edit = not busy and selected and not any(self.rows[i].get("ambiguous_iptc") for i in self.edit_ids)
+        self.save_btn.configure(state=state(can_edit))
         self.app.sidebar.open.configure(state=state(not busy))
         self.search_box.configure(state=state(not busy))
         self.filter.configure(state=state(not busy))
-        for widget in self.fields:
-            widget.configure(state=state(not busy and selected))
+        for i, widget in enumerate(self.fields):
+            self.replace_boxes[i].configure(state=state(can_edit))
+            editable = i not in self.mixed_fields or self.replace_boxes[i].get()
+            widget.configure(state=state(can_edit and editable))
         if self.app.processing:
             self.stop.configure(state="disabled" if self.app.stop_event.is_set() else "normal")
             self.stop.grid()
@@ -734,6 +810,20 @@ class StudioWorkspace(ctk.CTkFrame):
         job, ids = self.app.batch_queue, self.tree.selection()
         if self.busy or not ids or job is None or not self.settle_edits():
             return
+        affected = [Path(self.rows[i]["source"]).name for i in ids
+                    if not export_skip_reason(self.rows[i]) and
+                    any(iptc_text(word) != word for word in self.rows[i]["metadata"]["keywords"])]
+        if affected:
+            count = len(affected)
+            sample = "\n".join(affected[:5]) + ("\n…" if count > 5 else "")
+            if not messagebox.askyesno(
+                    "IPTC · MicrostockForge v3",
+                    self.tr(f"Počet fotek s dlouhými klíčovými slovy je {count}. V IPTC se tato slova zkrátí "
+                            "na nejvýše 64 bajtů. V XMP zůstanou celá. Pokračovat v exportu?",
+                            f"Photos with long keywords ({count}). IPTC will shorten these keywords to at most "
+                            "64 bytes. XMP will keep the full text. Continue exporting?") + "\n\n" + sample,
+                    parent=self.app, icon=messagebox.WARNING, default=messagebox.NO):
+                return
         from microstock_utils import MAX_JPEG_BYTES
         limit_size = self.app.limit_file_size.get()
         self.app.review_exporting = True

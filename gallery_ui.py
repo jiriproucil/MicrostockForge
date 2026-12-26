@@ -23,6 +23,7 @@ class ThumbnailGallery(tk.Canvas):
         self.cache = OrderedDict()
         self.workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="thumbnail")
         self.requests = {}
+        self.previews = {}
         self.poll_id = None
         self.columns = 1
         self.min_cell_width, self.cell_height = int(162 * scale), int(167 * scale)
@@ -52,6 +53,7 @@ class ThumbnailGallery(tk.Canvas):
                 if timer is not None:
                     self.after_cancel(timer)
             self.workers.shutdown(wait=False, cancel_futures=True)
+            self.previews.clear()
 
     def get_children(self):
         return tuple(self.rows)
@@ -207,6 +209,17 @@ class ThumbnailGallery(tk.Canvas):
             self.poll_id = self.after(40, self._collect)
         return None
 
+    def cancel_preview(self, owner):
+        previous = self.previews.pop(owner, None)
+        if previous:
+            previous[0].cancel()
+
+    def request_preview(self, owner, path, size, on_ready):
+        self.cancel_preview(owner)
+        self.previews[owner] = (self.workers.submit(self.preview_image, path, size), on_ready)
+        if self.poll_id is None:
+            self.poll_id = self.after(40, self._collect)
+
     def _collect(self):
         self.poll_id = None
         changed = False
@@ -224,7 +237,13 @@ class ThumbnailGallery(tk.Canvas):
             changed = True
         while len(self.cache) > 128:
             self.cache.popitem(last=False)
-        if self.requests:
+        for owner, (future, on_ready) in list(self.previews.items()):
+            if not owner.winfo_exists():
+                self.cancel_preview(owner)
+            elif future.done():
+                del self.previews[owner]
+                on_ready(future)
+        if self.requests or self.previews:
             self.poll_id = self.after(40, self._collect)
         if changed:
             self._schedule_draw()

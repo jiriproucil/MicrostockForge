@@ -8,6 +8,7 @@ user selects a model for the first time.
 from __future__ import annotations
 
 import importlib
+import hashlib
 import platform
 import shutil
 import subprocess
@@ -18,10 +19,46 @@ from metadata_runtime import ensure_tool
 
 
 APP_DIR = Path(__file__).resolve().parent
-READY_MARKER = APP_DIR / ".microstockforge-3-runtime-ready"
+READY_MARKER = APP_DIR / "venv" / ".microstockforge-3-runtime-ready"
 REQUIREMENTS = APP_DIR / "requirements.txt"
 MIN_PYTHON = (3, 10)
 MAX_PYTHON = (3, 13)
+
+
+def runtime_signature() -> str:
+    """Rebuild after venv creation, interpreter changes or a new dependency list."""
+    config = READY_MARKER.parent / "pyvenv.cfg"
+    return "\n".join((str(Path(sys.prefix).resolve()), platform.python_version(),
+                      str(config.stat().st_mtime_ns), hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()))
+
+
+def runtime_ready() -> bool:
+    try:
+        return (Path(sys.prefix).resolve() == READY_MARKER.parent.resolve()
+                and READY_MARKER.read_text(encoding="utf-8") == runtime_signature())
+    except (OSError, UnicodeError):
+        return False
+
+
+def can_adopt_existing_runtime() -> bool:
+    """Migrate the old app-wide marker only after checking this venv's packages."""
+    if READY_MARKER.exists() or not (APP_DIR / READY_MARKER.name).is_file():
+        return False
+    try:
+        from importlib.metadata import version
+        from packaging.requirements import Requirement
+        for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines():
+            line = line.partition("#")[0].strip()
+            if not line:
+                continue
+            package = Requirement(line)
+            if package.marker and not package.marker.evaluate():
+                continue
+            if not package.specifier.contains(version(package.name), prereleases=True):
+                return False
+        return True
+    except (ImportError, OSError, ValueError):
+        return False
 
 
 def run_pip(*arguments: str) -> None:
@@ -116,6 +153,8 @@ def verify_runtime() -> str:
 
 
 def main() -> int:
+    if "--ensure" in sys.argv and runtime_ready():
+        return 0
     print("MicrostockForge v3 — first-run setup")
     if sys.version_info < MIN_PYTHON or sys.version_info >= MAX_PYTHON:
         print(
@@ -126,21 +165,28 @@ def main() -> int:
     if not REQUIREMENTS.exists():
         print(f"ERROR: Missing dependency list: {REQUIREMENTS.name}")
         return 2
+    if "--ensure" in sys.argv and can_adopt_existing_runtime():
+        try:
+            verify_runtime()
+            READY_MARKER.write_text(runtime_signature(), encoding="utf-8")
+            return 0
+        except (OSError, RuntimeError):
+            pass
     try:
+        READY_MARKER.unlink(missing_ok=True)
+        signature = runtime_signature()
         run_pip("install", "--upgrade", "pip", "setuptools", "wheel")
         install_pytorch()
         run_pip("install", "-r", str(REQUIREMENTS))
         ensure_tool()
         backend = verify_runtime()
+        READY_MARKER.write_text(signature, encoding="utf-8")
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         READY_MARKER.unlink(missing_ok=True)
         print(f"\nSETUP FAILED: {exc}")
         print("Check your internet connection, free disk space and NVIDIA driver, then run Start again.")
         return 1
 
-    READY_MARKER.write_text(
-        f"Python {platform.python_version()}\n{backend}\n", encoding="utf-8"
-    )
     print(f"\nSetup complete. Selected hardware: {backend}")
     print("Model files will be downloaded only when each model is used for the first time.")
     return 0

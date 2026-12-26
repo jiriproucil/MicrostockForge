@@ -2,20 +2,21 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import tempfile
 import re
-import shutil
 import threading
 import time
 import uuid
-from embedded_metadata import stock_tags
+from contextlib import contextmanager, nullcontext
+from embedded_metadata import AmbiguousIPTCError, stock_tags
 from version import APP_VERSION
 from pathlib import Path
 
-from microstock_utils import (RAW_EXTENSIONS, open_stock_image, upright_image, profiled_rgb, publish_new_file, safe_output_path, save_stock_jpeg,
-                              transfer_metadata, write_embedded_metadata, write_json_atomic, write_stock_csv_files)
+from microstock_utils import (RAW_EXTENSIONS, publish_new_file, safe_output_path, write_rgb_jpeg_copy,
+                              write_embedded_metadata, write_json_atomic, write_stock_csv_files)
 
 
 def fingerprint(path):
@@ -23,8 +24,72 @@ def fingerprint(path):
     return [stat.st_size, stat.st_mtime_ns]
 
 
+def source_signature(path, *, copy_to=None):
+    path = Path(path)
+    stat = path.stat()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream, (copy_to.open("xb") if copy_to else nullcontext()) as snapshot:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+            if snapshot is not None:
+                snapshot.write(block)
+    after = path.stat()
+    if not os.path.samestat(stat, after) or (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise OSError(f"File changed while reading / Soubor se během čtení změnil: {path.name}")
+    # Keep the original two-number field readable by earlier v3 releases.
+    return {"fingerprint": [stat.st_size, stat.st_mtime_ns], "source_sha256": digest.hexdigest()}
+
+
+def same_source(saved, current):
+    if saved.get("source_sha256") and current.get("source_sha256"):
+        return saved["source_sha256"] == current["source_sha256"]
+    # Libraries created before content hashes only recorded the size and time.
+    return saved["fingerprint"] == current["fingerprint"]
+
+
+class ImageChangedError(ValueError):
+    retryable = False
+
+
+def _output_directory(folder):
+    directory = Path(folder).resolve() / "JPG-v3"
+    if directory.resolve() != directory:
+        raise ImageChangedError("JPG-v3 is redirected. / Složka JPG-v3 je přesměrována.")
+    return directory
+
+
+def _safe_output(path, folder):
+    path = Path(path)
+    try:
+        return (path.parent == folder / "JPG-v3" and path.suffix.lower() in {".jpg", ".jpeg"}
+                and path.resolve() == path)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _detach_output(row, *, clear_preparation=False):
+    """Keep the text and remember if a missing upscale needs an explicit rebuild."""
+    row.update(output=None, output_sha256=None)
+    if clear_preparation or not row.get("preparation"):
+        row.update(target=None, preparation=None, preparation_sha256=None,
+                   preparation_kind=None, preparation_profile=None)
+    if row.get("metadata") and not row.get("draft"):
+        row.update(done=True, status="review")
+    else:
+        row.update(done=False, status="draft" if row.get("draft") else "pending")
+
+
+def _profile_key(profile):
+    # The old five-field online profile included two irrelevant offline controls.
+    if isinstance(profile, (list, tuple)) and len(profile) == 5 and profile[0] == "Online":
+        return profile[0], profile[1], profile[4]
+    return profile
+
+
 def export_skip_reason(item):
     """Explain why a library row cannot be exported yet."""
+    if item.get("ambiguous_iptc"):
+        return item.get("error") or "Zvolte kódování IPTC v editoru. / Choose the IPTC encoding in the editor."
     if not item.get("metadata"):
         return item.get("error") or "A title and keywords are required. / Chybí název nebo klíčová slova."
     if not (item["done"] or item.get("shared_metadata")):
@@ -85,7 +150,7 @@ class BatchQueue:
                       if item.get("manual") and item.get("metadata")}
             for item in self.data["items"]:
                 old = edited.get(item["source"])
-                if old is None or old["fingerprint"] != item["fingerprint"]:
+                if old is None or not same_source(old, item):
                     continue
                 output = old.get("output") if old.get("output") and Path(old["output"]).is_file() else None
                 needs_upscale = (self.data["options"].get("mode") == "3"
@@ -94,6 +159,7 @@ class BatchQueue:
                     output = None  # A new upscale run must use its own settings.
                 item.update(metadata=copy.deepcopy(old["metadata"]), manual=True, done=not needs_upscale,
                             metadata_revision=old["metadata_revision"],
+                            output_sha256=old.get("output_sha256") if output else None,
                             output_kind=old.get("output_kind") if output else None,
                             status="pending" if needs_upscale else "review", error="", output=output, target=output)
 
@@ -108,6 +174,13 @@ class BatchQueue:
         folder = Path(data["folder"]).resolve()
         if not isinstance(data.get("options"), dict):
             raise ValueError("Invalid batch settings.")
+        inactive_ids = set()
+        if recover_external_sources:
+            # Reconcile inactive photos against the directory again. Validate
+            # their paths and handle a moved folder just like the visible rows.
+            inactive = data.pop("inactive_items", [])
+            inactive_ids = {row["id"] for row in inactive}
+            data["items"].extend(inactive)
         # The batch file lives in <folder>/.microstockforge. When the folder was moved
         # or renamed, follow it instead of pointing at the old location.
         location = Path(path).resolve().parent
@@ -146,9 +219,13 @@ class BatchQueue:
                 item["metadata_revision"] = [int(bool(item.get("manual"))), saved_ns, path.name]
             if item.get("preparation") and not re.fullmatch("[0-9a-f]{32}", item["preparation"]):
                 raise ValueError("Invalid batch preparation ID.")
-            for field in ("output", "target"):
-                if item.get(field) and Path(item[field]).resolve().parent != folder / "JPG-v3":
+            if any(item.get(k) and not _safe_output(item[k], folder) for k in ("output", "target")):
+                if path.name != "workspace.json":
                     raise ValueError("Batch output must be in its JPG folder.")
+                _detach_output(item, clear_preparation=True)
+                item["error"] = "Unsafe JPEG path detached. / Neplatná cesta k JPEG byla odpojena."
+            elif path.name == "workspace.json" and item.get("output") and not Path(item["output"]).is_file():
+                _detach_output(item)
             path_claim = item.get("output") or item.get("target")
             if path_claim:
                 claims.setdefault(Path(path_claim).resolve(), []).append(item)
@@ -158,13 +235,40 @@ class BatchQueue:
         for rows in claims.values():
             if len(rows) < 2:
                 continue
+            # A missing original's deleted JPG name may have been reused by a
+            # visible photo. Its archived claim must not invalidate that export.
+            for row in rows:
+                if row["id"] in inactive_ids:
+                    row.update(output=None, target=None, preparation=None, output_kind=None, upscale_profile=None)
+                    if row.get("metadata"):
+                        row.update(shared_metadata=True, done=True, status="review")
+            rows = [row for row in rows if row["id"] not in inactive_ids]
+            if len(rows) < 2:
+                continue
             confirmed = [row for row in rows if row.get("output")]
             for row in rows:
                 if len(confirmed) == 1 and row is confirmed[0]:
                     continue
+                if path.name == "workspace.json":
+                    _detach_output(row, clear_preparation=True)
+                    continue
                 row.update(output=None, target=None, done=False, status="pending", error="")
                 if not row.get("manual"):
                     row["metadata"] = None
+        if path.name == "workspace.json":
+            # 3.0.3 could mark the previous successful upscale unfinished
+            # while attempting another profile. Both export inputs still exist.
+            for row in data["items"]:
+                if row.get("output") and not row.get("output_sha256"):
+                    # Establish a baseline for unambiguous outputs produced before hashes existed.
+                    try:
+                        row["output_sha256"] = source_signature(row["output"])["source_sha256"]
+                    except OSError as exc:
+                        row["error"] = str(exc)
+                if (not row["done"] and row.get("metadata") and not row.get("draft")
+                        and row.get("output_kind") == "upscaled" and row.get("upscale_profile")
+                        and row.get("output") and Path(row["output"]).is_file()):
+                    row.update(done=True, status="review")
         return cls(path, data)
 
     @classmethod
@@ -188,7 +292,7 @@ class BatchQueue:
     def sync_folder_metadata(self):
         """Recover the latest text for each unchanged source, keeping this job's own JPGs and stages."""
         folder = Path(self.data["folder"])
-        rows = {(Path(i["source"]), tuple(i["fingerprint"])): i for i in self.data["items"]}
+        rows = {Path(i["source"]): i for i in self.data["items"]}
         if not rows:
             return False
         best = {key: row for key, row in rows.items() if row.get("metadata")}
@@ -200,8 +304,9 @@ class BatchQueue:
                 for item in other.data["items"]:
                     if not item.get("metadata"):
                         continue
-                    key = (Path(item["source"]), tuple(item["fingerprint"]))
-                    if key in rows and (key not in best or item["metadata_revision"] > best[key]["metadata_revision"]):
+                    key = Path(item["source"])
+                    if (key in rows and same_source(rows[key], item)
+                            and (key not in best or item["metadata_revision"] > best[key]["metadata_revision"])):
                         best[key] = item
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -213,7 +318,7 @@ class BatchQueue:
             if row is newest:
                 continue
             try:
-                if fingerprint(row["source"]) != row["fingerprint"]:
+                if not same_source(row, source_signature(row["source"])):
                     continue
                 metadata = clean_metadata(**newest["metadata"])
             except (OSError, TypeError, ValueError):
@@ -252,15 +357,16 @@ class BatchQueue:
         with self.lock:
             return copy.deepcopy(self.data)
 
-    def add_files(self, files):
+    def add_files(self, files, *, signatures=None):
         with self.lock:
             known = {item["source"] for item in self.data["items"]}
             original_count = len(known)
             for file in files:
                 source = str(Path(file).resolve())
                 if source not in known:
+                    signature = signatures[source] if signatures is not None else source_signature(source)
                     self.data["items"].append({"id": uuid.uuid4().hex, "source": source,
-                        "fingerprint": fingerprint(source), "output": None, "target": None,
+                        **signature, "output": None, "target": None,
                         "done": False, "status": "pending", "error": "", "metadata": None})
                     known.add(source)
             return len(known) != original_count
@@ -276,7 +382,7 @@ class BatchQueue:
         with self.lock:
             item = next(i for i in self.data["items"] if i["id"] == state["id"])
             if changes.get("metadata"):
-                changes.update(metadata_revision=self._next_metadata_revision(item), shared_metadata=False)
+                changes.update(metadata_revision=self._next_metadata_revision(item), shared_metadata=False, ambiguous_iptc=False)
             for key, value in changes.items():
                 if isinstance(value, Path):
                     value = str(value)
@@ -284,14 +390,64 @@ class BatchQueue:
                 state[key] = value
             self.save()
 
+    def _reserved_outputs(self, state):
+        return {Path(row[key]) for row in self.data["items"] if row["id"] != state["id"]
+                for key in ("output", "target") if row.get(key)}
+
+    @contextmanager
+    def _verified_source(self, state):
+        """A workspace processes exactly the bytes selected, even if the source is replaced later."""
+        source = Path(state["source"])
+        if source.resolve().parent != Path(self.data["folder"]):
+            raise ImageChangedError("Invalid source path / Neplatná cesta ke zdroji")
+        # Older standalone batch callbacks rely on the original absolute path.
+        workspace = self.path.name == "workspace.json"
+        with (tempfile.TemporaryDirectory() if workspace else nullcontext()) as tmp:
+            snapshot = Path(tmp) / source.name if workspace else None
+            current = source_signature(source, copy_to=snapshot)
+            if not same_source(state, current):
+                raise ImageChangedError("Source changed. Refresh the library. / Zdroj se změnil. Obnovte knihovnu.")
+            yield snapshot or source
+
+    def _check_output(self, state, target, *, copy_to=None):
+        if (not _safe_output(target, Path(self.data["folder"])) or target in self._reserved_outputs(state)
+                or target != Path(state["output"])):
+            raise ImageChangedError("Invalid or shared JPEG path. / Neplatná nebo sdílená cesta k JPEG.")
+        digest = source_signature(target, copy_to=copy_to)["source_sha256"]
+        expected = state.get("output_sha256")
+        if expected and digest != expected:
+            # Some old manual outputs are exact source copies, including CMYK JPEGs.
+            if state.get("output_kind") != "copy" or digest != state.get("source_sha256"):
+                raise ImageChangedError("JPEG changed outside the app. / JPEG se změnil mimo aplikaci.")
+        return digest
+
+    @contextmanager
+    def verified_output(self, state):
+        """Do not analyze a different image substituted while another row was being processed."""
+        target = Path(state["output"])
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / target.name
+            self._check_output(state, target, copy_to=snapshot)
+            yield snapshot
+
     def _finish_preparation(self, state, staged):
         """The public name is checkpointed only after this row's private JPG exists."""
+        directory = _output_directory(self.data["folder"])
+        if staged.parent != directory or staged.is_symlink():
+            raise ImageChangedError("Invalid staging path. / Neplatná dočasná cesta.")
+        reserved = self._reserved_outputs(state)
         target = Path(state["target"]) if state.get("target") else None
+        if target and (not _safe_output(target, directory.parent) or target in reserved):
+            target = None
+        expected = state.get("preparation_sha256")
         if staged.is_file():
+            digest = source_signature(staged)["source_sha256"]
+            if expected and expected != digest:
+                raise ImageChangedError("Prepared JPEG changed. / Připravený JPEG se změnil.")
             while True:
                 if target is None:
-                    target = safe_output_path(state["source"])
-                    self.update(state, target=target)
+                    target = safe_output_path(state["source"], reserved=reserved)
+                self.update(state, target=target, preparation_sha256=digest)
                 try:
                     publish_new_file(staged, target)
                     break
@@ -299,12 +455,23 @@ class BatchQueue:
                     target = None
         elif target is None or not target.is_file():
             return None
-        self.update(state, output=target, output_kind=state["preparation_kind"],
-                    preparation=None, preparation_kind=None)
+        else:
+            digest = source_signature(target)["source_sha256"]
+            if not expected or digest != expected:
+                return None
+        profile = state.get("preparation_profile")
+        pending = state.get("stability_job") or {}
+        completed_order = (profile and len(profile) >= 2 and profile[0] == "Online"
+                           and pending.get("model") == profile[1]
+                           and pending.get("source_sha256") == state.get("source_sha256"))
+        self.update(state, output=target, output_sha256=digest, output_kind=state["preparation_kind"],
+                    upscale_profile=profile, preparation=None, preparation_kind=None,
+                    preparation_profile=None, preparation_sha256=None,
+                    **({"stability_job": None} if completed_order else {}))
         return target
 
-    def prepare_output(self, state, prepare, *, upscale=False):
-        directory = Path(self.data["folder"]) / "JPG-v3"
+    def prepare_output(self, state, prepare, *, upscale=False, upscale_profile=None):
+        directory = _output_directory(self.data["folder"])
         directory.mkdir(exist_ok=True)
         if state.get("preparation"):
             staged = directory / f".{state['preparation']}.prepared"
@@ -313,10 +480,11 @@ class BatchQueue:
                 return recovered
         token = uuid.uuid4().hex
         staged = directory / f".{token}.prepared"
-        self.update(state, preparation=token, target=None,
-                    preparation_kind="upscaled" if upscale else "copy")
+        self.update(state, preparation=token, target=None, preparation_sha256=None,
+                    preparation_kind="upscaled" if upscale else "copy", preparation_profile=upscale_profile)
         try:
-            prepare(Path(state["source"]), staged)
+            with self._verified_source(state) as source:
+                prepare(source, staged)
         except Exception:
             staged.unlink(missing_ok=True)
             raise
@@ -344,7 +512,7 @@ class BatchQueue:
         except (ImportError, OSError, ValueError):
             return False
 
-    def states(self, selected=None, *, require_upscale=False):
+    def states(self, selected=None, *, require_upscale=False, upscale_profile=None):
         """Reconcile interrupted work and missing outputs before resuming."""
         with self.lock:
             result = []
@@ -354,10 +522,17 @@ class BatchQueue:
                 if item.get("preparation"):
                     staged = Path(self.data["folder"]) / "JPG-v3" / f".{item['preparation']}.prepared"
                     self._finish_preparation(item, staged)
+                if self.path.name == "workspace.json" and item.get("output"):
+                    try:
+                        item["output_sha256"] = self._check_output(item, Path(item["output"]))
+                    except (FileNotFoundError, ImageChangedError):
+                        _detach_output(item)
                 if require_upscale and item.get("output") and Path(item["output"]).is_file():
                     kind = item.get("output_kind")
-                    if kind == "copy" or (not kind and (item.get("manual") or item.get("shared_metadata"))
-                                          and self._legacy_manual_copy(item)):
+                    changed_profile = (upscale_profile is not None
+                                       and _profile_key(item.get("upscale_profile")) != _profile_key(upscale_profile))
+                    if changed_profile or kind == "copy" or (not kind and (item.get("manual") or item.get("shared_metadata"))
+                                                            and self._legacy_manual_copy(item)):
                         # Keep the previous export available until the new pixels are published.
                         source = Path(item["source"])
                         state = copy.deepcopy(item)
@@ -365,10 +540,14 @@ class BatchQueue:
                         if item["done"]:
                             state["_restore"] = item["status"]
                         try:
-                            if fingerprint(source) != item["fingerprint"]:
+                            current = source_signature(source)
+                            if not same_source(item, current):
                                 raise ValueError("Source changed / Zdroj se změnil")
+                            item.update(current)
+                            state.update(current)
                         except (OSError, ValueError) as exc:
                             item["error"] = state["error"] = str(exc)
+                            item["source_error"] = str(exc)
                             state["blocked"] = True
                         result.append(state)
                         continue
@@ -383,22 +562,33 @@ class BatchQueue:
                     result.append(state)
                     continue
                 try:
-                    current = fingerprint(item["source"])
-                except OSError:
-                    item.update(done=False, status="failed", error="Source file missing / Zdrojový soubor chybí")
+                    current = source_signature(item["source"])
+                    if self.path.name == "workspace.json" and not same_source(item, current):
+                        raise ValueError("Source changed. Refresh the library. / Zdroj se změnil. Obnovte knihovnu.")
+                except (OSError, ValueError) as exc:
                     state = copy.deepcopy(item)
-                    state.update(source=Path(state["source"]), blocked=True)
+                    error = "Source file missing / Zdrojový soubor chybí" if isinstance(exc, FileNotFoundError) else str(exc)
+                    state.update(source=Path(state["source"]), done=False, blocked=True, status="failed", error=error)
+                    item["error"] = error
+                    item["source_error"] = error
+                    if self.path.name != "workspace.json":
+                        item.update(done=False, status="failed")
                     result.append(state)
                     continue
-                if current != item["fingerprint"]:
-                    item.update(fingerprint=current, output=None, target=None, done=False,
-                                metadata=None, status="pending", error="Source changed / Zdroj se změnil")
+                if not same_source(item, current):
+                    item.update(output=None, target=None, done=False, metadata=None, draft=None, manual=False,
+                                shared_metadata=False, preparation=None, status="pending", error="Source changed / Zdroj se změnil")
+                item.update(current)
+                if item.pop("source_error", None) == item.get("error"):
+                    item["error"] = ""
                 # Legacy interrupted writes used the public path as the checkpoint.
                 target = item.get("output")
                 if not target and item.get("status") == "preparing" and not item.get("preparation"):
                     target = item.get("target")
                 if target and Path(target).is_file():
                     item["output"] = target
+                elif item.get("output") and self.path.name == "workspace.json":
+                    _detach_output(item)
                 elif item.get("output"):
                     item.update(output=None, target=None, done=False,
                                 metadata=item.get("metadata") if item.get("manual") or item.get("shared_metadata") else None)
@@ -432,13 +622,7 @@ class BatchQueue:
         with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
         try:
-            if source_path.suffix.lower() in {".jpg", ".jpeg"}:
-                shutil.copy2(source_path, temporary)
-            else:
-                with open_stock_image(source_path) as source:
-                    image = profiled_rgb(upright_image(source))
-                    save_stock_jpeg(image, temporary)
-                    transfer_metadata(source_path, temporary, image.size)
+            write_rgb_jpeg_copy(source_path, temporary)
             publish_new_file(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -470,27 +654,43 @@ class BatchQueue:
                         self.export_errors.append((Path(item["source"]).name, reason))
                     continue
                 try:
-                    if not item.get("output") and (item.get("manual") or item.get("shared_metadata")):
-                        if fingerprint(item["source"]) != item["fingerprint"]:
+                    _output_directory(self.data["folder"])
+                    if item.get("output"):
+                        try:
+                            item["output_sha256"] = self._check_output(item, Path(item["output"]))
+                        except (FileNotFoundError, ImageChangedError):
+                            if self.path.name != "workspace.json":
+                                raise
+                            _detach_output(item)
+                    if not item.get("output") and item.get("output_kind") == "upscaled":
+                        raise FileNotFoundError(
+                            "Upscaled JPEG missing or changed. Run upscale again. / "
+                            "Zvětšený JPEG chybí nebo se změnil. Spusťte znovu zvětšení.")
+                    if not item.get("output") and (item.get("manual") or item.get("shared_metadata")
+                                                   or self.path.name == "workspace.json"):
+                        current = source_signature(item["source"])
+                        if not same_source(item, current):
                             raise ValueError("Source changed / Zdroj se změnil")
+                        item.update(current)
                         self.prepare_manual_output(item, prepare)
                     if not item.get("output"):
                         raise FileNotFoundError(
                             "Prepared JPG is missing; resume the batch. / Připravený JPG chybí; obnovte dávku.")
                     target = Path(item["output"])
-                    if target.resolve().parent != Path(self.data["folder"]).resolve() / "JPG-v3":
-                        raise ValueError("Invalid output path")
-                    if not target.is_file():
-                        raise FileNotFoundError(
-                            "Prepared JPG is missing; resume the batch. / Připravený JPG chybí; obnovte dávku.")
                     metadata = clean_metadata(**item["metadata"])
                     title, description, keywords = metadata["title"], metadata["description"], metadata["keywords"]
-                    write_embedded_metadata(target, max_jpeg_bytes=max_jpeg_bytes,
+                    # Previously prepared JPEGs may still have CMYK pixels.
+                    write_embedded_metadata(target, max_jpeg_bytes=max_jpeg_bytes, prepare_copy=write_rgb_jpeg_copy,
+                                            iptc_charset=item.get("iptc_charset"),
+                                            before_replace=lambda path: self._check_output(item, path),
                                             **stock_tags(title, description, keywords))
+                    item["output_sha256"] = source_signature(target)["source_sha256"]
                     records.append({"filename": str(target), **metadata})
                     exported.append(item)
                 except Exception as exc:
                     item["error"] = str(exc)
+                    if isinstance(exc, AmbiguousIPTCError):
+                        item["ambiguous_iptc"] = True
                     if item["done"]:
                         item["status"] = "review"
                     self.export_errors.append((Path(item["source"]).name, str(exc)))
@@ -502,7 +702,17 @@ class BatchQueue:
                     self.save()
                     raise first_error
                 raise ValueError("No photos ready to export. / Žádné fotografie nejsou připravené k exportu.")
-            paths = write_stock_csv_files(records, Path(self.data["folder"]) / "JPG-v3", time.strftime("%Y%m%d-%H%M%S"))
+            try:
+                paths = write_stock_csv_files(records, _output_directory(self.data["folder"]),
+                                              time.strftime("%Y%m%d-%H%M%S"))
+            except Exception as exc:
+                message = (f"{len(records)} JPEG saved, CSV export failed. / "
+                           f"Uloženo {len(records)} JPEG, zápis CSV selhal. {exc}")
+                for item in exported:
+                    if item["done"]:
+                        item.update(status="review", error=message)
+                self.save()
+                raise OSError(message) from exc
             self.exported_count = len(records)
             for item in exported:
                 if item["done"]:

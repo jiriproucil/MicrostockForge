@@ -31,7 +31,7 @@ from queue import Empty, Queue
 from microstock_utils import (
     RAW_EXTENSIONS, IMAGE_EXTENSIONS, MAX_JPEG_BYTES, open_stock_image, save_stock_jpeg,
     interruptible_request, library_image_files, limit_jpeg_bytes, metadata_preview,
-    transfer_metadata, upright_image,
+    can_copy_rgb_jpeg, transfer_metadata, upright_image,
     RequestPacer, gemini_answer,
     blend_face_restoration,
     canonical_compute_engine,
@@ -40,6 +40,7 @@ from microstock_utils import (
     parse_trend_rows,
     profiled_rgb,
     publish_new_file,
+    publish_unique,
     release_accelerator_memory,
     safe_output_path,
     write_embedded_metadata,
@@ -57,9 +58,14 @@ from offline_image_generator import (
     DeviceUnavailableError,
     OfflineImageGenerator,
     recommended_dimensions,
-    unique_output_path,
+    check_generation_directory,
+    save_generated_image,
 )
 from ai_backends import (
+    APIError,
+    check_api_response,
+    safe_api_error,
+    validate_api_key,
     DEFAULT_ONLINE_METADATA_MODEL,
     OFFLINE_IMAGE_MODELS,
     OFFLINE_METADATA_MODELS,
@@ -712,8 +718,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.selected_folder = ctk.StringVar(value="")
         self.selected_folder.trace_add("write", self.save_config)
 
-        self.api_key = ctk.StringVar(value="")
-        self.api_key.trace_add("write", self.save_config) 
         self.google_api_key = ctk.StringVar(value="")
         self.openai_api_key = ctk.StringVar(value="")
         self.stability_api_key = ctk.StringVar(value="")
@@ -1500,11 +1504,19 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
     def update_image_generation_models(self):
         online = self.image_mode.get() == "Online"
+        provider_hint = "Choose a provider. / Vyberte poskytovatele."
+        if self.image_generation_status.cget("text") == provider_hint:
+            self.image_generation_status.configure(text=self.t("generation_ready"))
         self.image_provider_menu.configure(state="normal" if online else "disabled")
         self.image_device_menu.configure(state="disabled" if online else "normal")
         self.image_offline_checkbox.configure(state="disabled" if online else "normal")
         if online:
-            values = list(ONLINE_IMAGE_MODELS[self.image_online_provider.get()])
+            values = list(ONLINE_IMAGE_MODELS.get(self.image_online_provider.get(), {}))
+            if not values:
+                self.image_model_source.set("")
+                self.image_model_entry.configure(values=[], state="disabled")
+                self.image_generation_status.configure(text=provider_hint)
+                return
             # Online providers only accept their own preset names.
             self.image_model_entry.configure(values=values, state="readonly")
             if self.image_model_source.get() not in values:
@@ -1631,8 +1643,13 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             }
             if not options["output_dir"]:
                 raise ValueError("Output folder is empty.")
-            if options["mode"] == "Online" and not self._provider_key(options["provider"]):
-                raise ValueError(f"Missing {options['provider']} API key in Settings.")
+            if options["mode"] not in ("Offline", "Online") or not 1 <= options["count"] <= 4:
+                raise ValueError("Select Offline or Online and 1–4 images. / Zvolte Offline nebo Online a 1–4 obrázky.")
+            if options["mode"] == "Online":
+                if options["provider"] not in ONLINE_IMAGE_MODELS:
+                    raise ValueError("Choose a provider. / Vyberte poskytovatele.")
+                if not self._provider_key(options["provider"]):
+                    raise ValueError(f"Missing {options['provider']} API key in Settings.")
         except (TypeError, ValueError) as exc:
             messagebox.showerror("Invalid settings", str(exc))
             return
@@ -1661,6 +1678,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
     def _image_generation_worker(self, options):
         saved = []
         error = None
+        api_key = ""
         try:
             def report(value, path):
                 saved.append(Path(path))
@@ -1674,6 +1692,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             mode = options.pop("mode")
             provider = options.pop("provider")
             api_key = options.pop("api_key")
+            if mode not in ("Offline", "Online") or not 1 <= options["count"] <= 4:
+                raise ValueError("Invalid generation mode or count. / Neplatný režim nebo počet obrázků.")
             if mode == "Offline":
                 if self.image_generator is None:
                     self.image_generator = OfflineImageGenerator(logger=self.log)
@@ -1684,6 +1704,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             else:
                 model_choice = options["model_source"]
                 output_dir = options["output_dir"]
+                if provider not in ONLINE_IMAGE_MODELS:
+                    raise ValueError("Choose a provider. / Vyberte poskytovatele.")
                 prompt = options["prompt"]
                 width, height = options["width"], options["height"]
                 divisor = max(1, math.gcd(width, height))
@@ -1696,6 +1718,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         f"providers; using the nearest ratio {aspect_ratio}."
                     )
                 for index in range(1, options["count"] + 1):
+                    check_generation_directory(output_dir)
                     if self.generation_stop.is_set():
                         break
                     # The provider may bill an accepted synchronous request. Keep its result.
@@ -1705,12 +1728,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         prompt=prompt,
                         aspect_ratio=aspect_ratio,
                     )
-                    target = unique_output_path(output_dir, prompt, index)
-                    save_stock_jpeg(image, target)
+                    target = save_generated_image(image, output_dir, prompt, index, online=True)
                     report(index / options["count"], target)
         except Exception as exc:
             if not (isinstance(exc, InterruptedError) and self.generation_stop.is_set()):
-                error = self.t("generation_error").format(exc)
+                error = self.t("generation_error").format(safe_api_error(exc, api_key))
         finally:
             def finish():
                 self.generating_images = False
@@ -1957,7 +1979,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             legacy_key = data.get("api_key", "")
             if not isinstance(legacy_key, str):
                 legacy_key = ""
-            self.api_key.set(legacy_key)
             apply("google_api_key", self.google_api_key, legacy_key if provider_is_gemini else "")
             apply("openai_api_key", self.openai_api_key, "" if provider_is_gemini else legacy_key)
             apply("stability_api_key", self.stability_api_key, "")
@@ -1980,9 +2001,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             apply("tile_size", self.tile_size, "Medium Memory (Tile 256)")
             apply("face_fix_weight", self.face_fix_weight, 0.97)
             apply("limit_file_size", self.limit_file_size, True)
-            apply("metadata_mode", self.metadata_mode, "Online")
+            modes = ("Offline", "Online")
+            apply("metadata_mode", self.metadata_mode, "Offline", allowed=modes)
             apply("offline_metadata_model", self.offline_metadata_model, next(iter(OFFLINE_METADATA_MODELS)))
-            apply("upscale_mode", self.upscale_mode, "Offline")
+            apply("upscale_mode", self.upscale_mode, "Offline", allowed=modes)
             apply("online_upscale_model", self.online_upscale_model, next(iter(ONLINE_UPSCALE_MODELS)))
             apply("image_model_source", self.image_model_source, DEFAULT_MODEL)
             apply("image_device", self.image_device, "Auto")
@@ -1996,17 +2018,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             apply("image_guidance", self.image_guidance, "7.0")
             apply("image_seed", self.image_seed, "-1")
             apply("image_count", self.image_count, "1")
-            apply("image_mode", self.image_mode, "Offline")
-            apply("image_online_provider", self.image_online_provider, "Stability AI")
+            apply("image_mode", self.image_mode, "Offline", allowed=modes)
+            apply("image_online_provider", self.image_online_provider,
+                  "" if "image_online_provider" in data else "Stability AI", allowed=ONLINE_IMAGE_MODELS)
             apply("complete_create_enabled", self.complete_create_enabled, False)
-            apply("complete_create_mode", self.complete_create_mode, "Offline")
+            apply("complete_create_mode", self.complete_create_mode, "Offline", allowed=modes)
             apply("complete_create_model", self.complete_create_model, next(iter(OFFLINE_IMAGE_MODELS)))
             apply("complete_create_prompt", self.complete_create_prompt, "")
             apply("complete_upscale_enabled", self.complete_upscale_enabled, True)
-            apply("complete_upscale_mode", self.complete_upscale_mode, "Offline")
+            apply("complete_upscale_mode", self.complete_upscale_mode, "Offline", allowed=modes)
             apply("complete_upscale_model", self.complete_upscale_model, "RealESRGAN_x4plus")
             apply("complete_metadata_enabled", self.complete_metadata_enabled, True)
-            apply("complete_metadata_mode", self.complete_metadata_mode, "Online")
+            apply("complete_metadata_mode", self.complete_metadata_mode, "Offline", allowed=modes)
             apply("complete_metadata_model", self.complete_metadata_model, DEFAULT_ONLINE_METADATA_PROFILE)
         finally:
             self._loading_config = False
@@ -2015,7 +2038,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         return {
             "language": self.language.get(),
             "ai_provider": self.ai_provider.get(),
-            "api_key": self.api_key.get(),
             "google_api_key": self.google_api_key.get(),
             "openai_api_key": self.openai_api_key.get(),
             "stability_api_key": self.stability_api_key.get(),
@@ -2146,9 +2168,38 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.log(("Doplňte API klíč v Nastavení: " if options["language"] == "Čeština" else "Add API key in Settings: ") + ", ".join(missing))
             return
 
+        for service in dict.fromkeys(required):
+            try:
+                validate_api_key(self._provider_key(service))
+            except APIError as exc:
+                self.log(f"[!] {service}: {exc}")
+                return
+
         try:
             if options.get("_batch_path"):
                 job = BatchQueue.load(options["_batch_path"])
+                online_upscale = (
+                    options["mode"] == "1" and options["upscale_mode"] == "Online"
+                    or options["mode"] == "3" and options["complete_upscale_enabled"]
+                    and options["complete_upscale_mode"] == "Online"
+                )
+                if online_upscale:
+                    model = options["online_upscale_model"] if options["mode"] == "1" else options["complete_upscale_model"]
+                    selection = set(options["_selected"]) if options.get("_selected") is not None else None
+                    pending = [row for row in job.data["items"]
+                               if (selection is None or row["id"] in selection)
+                               and (row.get("stability_job") or {}).get("model") == model
+                               and row["stability_job"].get("confirm")]
+                    if pending:
+                        names = "\n".join(Path(row["source"]).name for row in pending[:8])
+                        if not messagebox.askyesno(
+                                "Stability AI",
+                                ("Výsledek předchozí objednávky nelze ověřit. Objednat znovu za další poplatek?"
+                                 if options["language"] == "Čeština" else
+                                 "The previous result could not be verified. Submit a new, potentially billable order?")
+                                + f" ({len(pending)})\n{names}", parent=self, default=messagebox.NO):
+                            return
+                        options["_confirmed_orders"] = {row["id"] for row in pending}
                 if job.data.get("creation") == "running" and options.get("_workspace"):
                     if options["complete_create_enabled"] and not messagebox.askyesno(
                             "MicrostockForge v3",
@@ -2323,7 +2374,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             if not self.stop_event.is_set():
                 success = self._process_worker(options)
         except Exception as exc:
-            self.log(f"[!] Processing failed: {exc}")
+            detail = safe_api_error(exc, options.get("stability_api_key"),
+                                    options.get("google_api_key"), options.get("openai_api_key"))
+            self.log(f"[!] Processing failed: {detail}")
         finally:
             try:
                 self._release_models()
@@ -2346,6 +2399,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             options["online_upscale_model"] if mode == "1" else options["complete_upscale_model"]
         )
         metadata_mode = options["metadata_mode"] if mode == "2" else options["complete_metadata_mode"]
+        for enabled, backend in ((use_create, options.get("complete_create_mode")),
+                                 (use_upscale, upscale_mode), (use_metadata, metadata_mode)):
+            if enabled and backend not in ("Offline", "Online"):
+                raise ValueError("Select Offline or Online. / Zvolte Offline nebo Online.")
 
         final_model = options["model"]
         if use_metadata and metadata_mode == "Online" and mode == "2" and final_model in ["Custom model...", "Vlastní model..."]: 
@@ -2407,6 +2464,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     )
                 else:
                     create_provider, create_label = self._split_profile(create_model)
+                    check_generation_directory(folder)
                     image = generate_online_image(
                         provider=create_provider,
                         model_choice=create_label,
@@ -2417,8 +2475,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         }.get(create_provider, ""),
                         prompt=prompt,
                     )
-                    target = unique_output_path(folder, prompt)
-                    save_stock_jpeg(image, target)
+                    target = save_generated_image(image, folder, prompt, online=True)
                     created = [target]
                     self.log(f"   [OK] Created: {target}")
                 creation_finished = True
@@ -2435,7 +2492,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 if isinstance(exc, InterruptedError) and self.stop_event.is_set():
                     self.log(self.t("generation_stopped"))
                 else:
-                    self.log(f"[!] Image creation failed: {exc}")
+                    message = (safe_api_error(exc, options["google_api_key"], options["openai_api_key"],
+                                              options["stability_api_key"])
+                               if options["complete_create_mode"] == "Online" else str(exc))
+                    self.log(f"[!] Image creation failed: {message}")
                 if batch is not None:
                     # Registration/checkpoint failures must not regenerate a saved image.
                     # The recovery UI can adopt existing images from a running batch.
@@ -2450,25 +2510,30 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.log(self.t("log_stopped").format(0))
             return
 
+        upscale_profile = None
         if batch is not None:
-            states = batch.states(selected, require_upscale=use_upscale)
+            if options.get("_workspace") and use_upscale:
+                upscale_profile = [upscale_mode, upscale_model_choice,
+                                   multiplier_val if upscale_mode == "Offline" else None,
+                                   options["face_fix_weight"] if upscale_mode == "Offline" else None,
+                                   options["limit_file_size"]]
+            states = batch.states(selected, require_upscale=use_upscale, upscale_profile=upscale_profile)
             if options.get("_workspace"):
-                upscale_profile = [upscale_mode, upscale_model_choice, multiplier_val,
-                                   options["face_fix_weight"], options["limit_file_size"]]
                 for state in states:
                     if state.get("blocked"):
                         continue
-                    if use_upscale and state.get("output") and state.get("upscale_profile") != upscale_profile:
-                        # Reuse identical completed pixels on retry. Changed settings start from the source.
-                        state.update(output=None, target=None, done=False)
-                    elif use_metadata and not state.get("metadata"):
+                    if use_metadata and not state.get("metadata"):
                         state["done"] = False
                     if state.get("draft") and not options.get("_regenerate"):
                         state["_keep_draft"] = True
             for state in states:
                 if (use_upscale and not options.get("_regenerate") and state.get("metadata")
                         and state["output"] is None and not state.get("_restore") and not state.get("blocked")):
-                    batch.update(state, done=False, status="pending")
+                    # Scheduling an upscale must not invalidate previously exportable text.
+                    if state["done"]:
+                        state["_restore"] = state.get("status") or "review"
+                        state["_first_upscale"] = True
+                    state["done"] = False
             if options.get("_regenerate"):
                 # Only this run treats the rows as unfinished. On disk they stay finished
                 # with their current metadata until new metadata really arrives, so a
@@ -2496,12 +2561,23 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         def idle_status(state):
             return state.get("_restore") or ("prepared" if state.get("output") else "pending")
 
+        authorization_errors = {}
+
+        def public_error(error):
+            return safe_api_error(error, options.get("stability_api_key"),
+                                  options.get("google_api_key"), options.get("openai_api_key"))
+
         def mark_failed(state, error):
             # A row that is being regenerated keeps its previous result and only
             # reports why the new attempt failed.
             if not getattr(error, "retryable", True) or isinstance(error, Image.DecompressionBombError):
                 state["blocked"] = True
-            checkpoint(state, status=state.get("_restore") or "failed", error=str(error))
+            if state.get("_first_upscale") and not self.stop_event.is_set():
+                # A failed upscale must not silently export the smaller original.
+                # STOP alone leaves the previously exportable text intact.
+                checkpoint(state, done=False, status="failed", error=public_error(error))
+            else:
+                checkpoint(state, status=state.get("_restore") or "failed", error=public_error(error))
 
         def checkpoint(state, **changes):
             if batch is not None:
@@ -2519,6 +2595,23 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.set_progress(self.current_base_progress)
 
         def prepare_one(state, upsampler, face_enhancer):
+            online = use_upscale and upscale_mode == "Online"
+            if online and "upscale" in authorization_errors:
+                raise APIError(authorization_errors["upscale"], authorization=True)
+            pending = state.get("stability_job") or {}
+            identity = {"model": upscale_model_choice, "source_sha256": state.get("source_sha256")}
+            if not online or any(pending.get(key) != value for key, value in identity.items()):
+                pending = {}
+            if pending.get("confirm"):
+                confirmed = options.get("_confirmed_orders", set())
+                if state.get("id") not in confirmed:
+                    raise APIError("Previous Stability AI result unknown. / Výsledek objednávky Stability AI není znám.")
+                confirmed.remove(state["id"])
+                pending = {}
+
+            def save_order(order):
+                checkpoint(state, stability_job={**identity, **order} if order else None)
+
             def prepare(source, target=None):
                 return self.gui_process_image_ai(
                     source,
@@ -2531,19 +2624,19 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     {
                         "api_key": options["stability_api_key"],
                         "model": upscale_model_choice,
-                    } if use_upscale and upscale_mode == "Online" else None,
+                        "generation_id": pending.get("id"),
+                        "save_job": save_order,
+                    } if online else None,
                     output_path=target,
                 )
             if batch is not None:
                 checkpoint(state, status="preparing", error="")
-                output = batch.prepare_output(state, prepare, upscale=use_upscale)
+                output = batch.prepare_output(state, prepare, upscale=use_upscale, upscale_profile=upscale_profile)
                 self.log(f"   [OK] Saved safely to: {output}")
             else:
                 output = prepare(state["source"])
-            ready = {"output": output, "status": "prepared", "error": ""}
-            if batch is not None and options.get("_workspace") and use_upscale:
-                ready["upscale_profile"] = upscale_profile
-            checkpoint(state, **ready)
+            checkpoint(state, output=output, status="prepared", error="",
+                       **({"stability_job": None} if online and state.get("stability_job") else {}))
 
         offline_device_error = None
 
@@ -2561,27 +2654,28 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 if offline_device_error is not None:
                     mark_failed(state, DeviceUnavailableError(offline_device_error))
                     return
+                if "metadata" in authorization_errors:
+                    raise APIError(authorization_errors["metadata"], authorization=True)
                 checkpoint(state, status="metadata", error="")
                 self.log(self.t("log_gen_tags").format(provider)) 
-                if metadata_mode == "Offline":
-                    if self.offline_metadata_generator is None:
-                        self.offline_metadata_generator = OfflineMetadataGenerator(logger=self.log)
-                    raw_ai = self.offline_metadata_generator.analyze(
-                        current_file, final_model, options["compute_engine"]
-                    )
-                else:
-                    raw_ai = self.gui_analyze_image_core( 
-                        current_file, 
-                        provider,
-                        api_key,
-                        final_model, 
-                    ) 
+                from contextlib import nullcontext
+                with (batch.verified_output(state) if batch else nullcontext(current_file)) as image:
+                    if metadata_mode == "Offline":
+                        if self.offline_metadata_generator is None:
+                            self.offline_metadata_generator = OfflineMetadataGenerator(logger=self.log)
+                        raw_ai = self.offline_metadata_generator.analyze(
+                            image, final_model, options["compute_engine"]
+                        )
+                    else:
+                        raw_ai = self.gui_analyze_image_core(image, provider, api_key, final_model)
                 if self.stop_event.is_set() and not raw_ai:
                     raise RuntimeError("stopped")
-                if not raw_ai: 
-                    raise RuntimeError(self.t("log_tags_invalid"))
+                if not raw_ai:
+                    raise APIError(self.t("log_tags_invalid"))
                 if batch is not None:
                     title, description, keywords = parse_metadata_response(raw_ai)
+                    if not title or not keywords:
+                        raise APIError(self.t("log_tags_invalid"))
                     metadata = clean_metadata(title, description, keywords)
                     record = {"filename": str(current_file), **metadata}
                     checkpoint(state, metadata=metadata, draft=None, done=True, status="review", error="", manual=False)
@@ -2624,8 +2718,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         checkpoint(state, status=idle_status(state), error="")
                         break
                     except Exception as exc:
+                        if getattr(exc, "authorization", False):
+                            authorization_errors["upscale"] = public_error(exc)
+                        if (state.get("stability_job") or {}).get("confirm"):
+                            state["blocked"] = True
                         mark_failed(state, exc)
-                        self.log(f"[!] Error processing file {state['source'].name}: {exc}")
+                        self.log(f"[!] Error processing file {state['source'].name}: {public_error(exc)}")
             finally:
                 upsampler = face_enhancer = None
                 release_accelerator_memory()
@@ -2650,10 +2748,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         # Stopped, not failed: the row simply waits for the next run.
                         checkpoint(state, status=idle_status(state), error="")
                     else:
+                        if getattr(loop_ex, "authorization", False):
+                            authorization_errors["metadata"] = public_error(loop_ex)
                         mark_failed(state, loop_ex)
                         if isinstance(loop_ex, DeviceUnavailableError):
                             offline_device_error = str(loop_ex)
-                        self.log(f"[!] Error processing file {state['source'].name}: {loop_ex}")
+                        self.log(f"[!] Error processing file {state['source'].name}: {public_error(loop_ex)}")
                     release_accelerator_memory()
 
         try:
@@ -2673,7 +2773,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         except Exception as exc:
             # Keep completed records available for CSV export and the final summary
             # even when a later retry cannot initialize its processing models.
-            self.log(f"[!] Processing failed: {exc}")
+            self.log(f"[!] Processing failed: {public_error(exc)}")
             for state in states:
                 if not state["done"]:
                     mark_failed(state, exc)
@@ -2745,7 +2845,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         if output_path is not None and new_jpg_path.exists():
             raise FileExistsError(f"Output already exists: {new_jpg_path}")
 
-        copy_jpeg = not use_upscale and file_path.suffix.lower() in {".jpg", ".jpeg"}
+        copy_jpeg = not use_upscale and can_copy_rgb_jpeg(file_path)
         with tempfile.NamedTemporaryFile(dir=new_jpg_path.parent, suffix=".tmp", delete=False) as stream:
             temp_jpg_path = Path(stream.name)
         try:
@@ -2763,6 +2863,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                                 api_key=online_upscale_options["api_key"],
                                 model_choice=online_upscale_options["model"],
                                 stop_event=self.stop_event,
+                                generation_id=online_upscale_options.get("generation_id"),
+                                save_job=online_upscale_options.get("save_job"),
                             )
                         else:
                             self.log(
@@ -2860,10 +2962,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             except OSError:
                 pass
             if not (isinstance(load_error, InterruptedError) and self.stop_event.is_set()):
-                self.log(f"   [!] Failed to load or process image file: {load_error}")
+                detail = safe_api_error(load_error, (online_upscale_options or {}).get("api_key"))
+                self.log(f"   [!] Failed to load or process image file: {detail}")
             raise
  
     def gui_analyze_image_core(self, image_path, provider, api_key, model): 
+        validate_api_key(api_key)
         try: 
             with metadata_preview(image_path) as img_rgb:
                 buffer = io.BytesIO() 
@@ -2888,7 +2992,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         if provider == "Google Gemini": 
             # The key is sent in a header so it never appears in URLs, exceptions or the log.
             endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent" 
-            gemini_headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+            headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
             payload = { 
                 "contents": [ 
                     { 
@@ -2905,38 +3009,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 ],
                 "generationConfig": {"responseMimeType": "application/json"},
             } 
-            for attempt in range(API_ATTEMPTS_PER_REQUEST): 
-                if not self.gemini_pacer.wait(self.stop_event):
-                    return None
-                try: 
-                    response = requests.post(endpoint, headers=gemini_headers, json=payload, timeout=40) 
-                    if response.status_code == 200: 
-                        data = response.json() 
-                        answer = gemini_answer(data)
-                        if answer:
-                            return answer
-                        self.log("   [!] Gemini returned an empty response.") 
-                        return None 
-                    
-                    if response.status_code == 429:
-                        delay = parse_retry_delay(response.text, response.headers, default=20)
-                        self.log(self.t("log_rate_wait").format(
-                            "Gemini", int(round(delay)), attempt + 1, API_ATTEMPTS_PER_REQUEST))
-                        if not self._pause(delay):
-                            return None
-                    else:
-                        self.log(
-                            f"   [!] Gemini API error {response.status_code} "
-                            f"(attempt {attempt + 1}/{API_ATTEMPTS_PER_REQUEST}): " 
-                            f"{response.text[:200]}" 
-                        ) 
-                        if not self._pause(5):
-                            return None
-                except (requests.RequestException, KeyError, IndexError, ValueError) as ex: 
-                    self.log(f"   [!] Gemini request failed (attempt {attempt + 1}/{API_ATTEMPTS_PER_REQUEST}): {ex}") 
-                    if not self._pause(5):
-                        return None
-        else: 
+        elif provider in ("OpenAI", "OpenAI ChatGPT"):
             endpoint = "https://api.openai.com/v1/chat/completions" 
             headers = { 
                 "Authorization": f"Bearer {api_key}", 
@@ -2961,42 +3034,44 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 "max_tokens": 500, 
                 "response_format": {"type": "json_object"},
             } 
-            for attempt in range(API_ATTEMPTS_PER_REQUEST): 
-                if self.stop_event.is_set():
-                    return None
-                try: 
-                    response = requests.post( 
-                        endpoint, headers=headers, json=payload, timeout=40 
-                    ) 
-                    if response.status_code == 200: 
-                        data = response.json() 
-                        choices = data.get("choices") or [] 
-                        if choices: 
-                            content = choices[0].get("message", {}).get("content") 
-                            if content: 
-                                return content 
-                        self.log("   [!] OpenAI returned an empty response.") 
-                        return None 
-                    
-                    if response.status_code == 429:
-                        delay = parse_retry_delay(response.text, response.headers, default=20)
-                        self.log(self.t("log_rate_wait").format(
-                            "OpenAI", int(round(delay)), attempt + 1, API_ATTEMPTS_PER_REQUEST))
-                        if not self._pause(delay):
-                            return None
-                    else:
-                        self.log(
-                            f"   [!] OpenAI API error {response.status_code} "
-                            f"(attempt {attempt + 1}/{API_ATTEMPTS_PER_REQUEST}): " 
-                            f"{response.text[:200]}" 
-                        ) 
-                        if not self._pause(5):
-                            return None
-                except (requests.RequestException, KeyError, IndexError, ValueError) as ex: 
-                    self.log(f"   [!] OpenAI request failed (attempt {attempt + 1}/{API_ATTEMPTS_PER_REQUEST}): {ex}") 
-                    if not self._pause(5):
-                        return None
-        return None 
+        else:
+            raise APIError("Unknown metadata provider. / Neznámý poskytovatel metadat.")
+
+        gemini = provider == "Google Gemini"
+        for attempt in range(1, API_ATTEMPTS_PER_REQUEST + 1):
+            if self.stop_event.is_set() or (gemini and not self.gemini_pacer.wait(self.stop_event)):
+                return None
+            delay = 5
+            try:
+                response = requests.post(endpoint, headers=headers, json=payload, timeout=40)
+                if response.status_code == 429 and attempt < API_ATTEMPTS_PER_REQUEST:
+                    delay = parse_retry_delay(response.text, response.headers, default=20)
+                    self.log(self.t("log_rate_wait").format(
+                        provider, int(round(delay)), attempt, API_ATTEMPTS_PER_REQUEST))
+                check_api_response(response, provider)
+                data = response.json()
+                if gemini:
+                    answer = gemini_answer(data)
+                else:
+                    choices = data.get("choices") or []
+                    answer = choices[0].get("message", {}).get("content") if choices else None
+                if answer:
+                    return answer
+                self.log(f"   [!] {provider} returned an empty response.")
+                return None
+            except APIError as exc:
+                if not exc.retryable:
+                    raise
+                detail = str(exc)
+            except (requests.RequestException, KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+                detail = safe_api_error(exc, api_key)
+            self.log(f"   [!] {provider} ({attempt}/{API_ATTEMPTS_PER_REQUEST}): {detail}")
+            if attempt == API_ATTEMPTS_PER_REQUEST:
+                # The per-request budget is exhausted. Do not retry the whole
+                # file another three times on top of it.
+                raise APIError(detail)
+            if not self._pause(delay):
+                return None
 
     def gui_write_metadata(self, image_path, raw_data): 
         try: 
@@ -3107,6 +3182,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         for attempt in range(3):
             delay = 3
             try:
+                validate_api_key(api_key)
                 self.set_photo_progress(0.3 + attempt * 0.1)
                 if gemini and not self.gemini_pacer.wait(self.trends_stop):
                     return
@@ -3122,13 +3198,17 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     rows = parse_trend_rows(answer)
                     message = "trends_invalid"
                     break
-                self.log(f"[!] Trends API error {response.status_code}: {response.text[:200]}")
                 if response.status_code == 429:
                     delay = parse_retry_delay(response.text, response.headers)
+                check_api_response(response, provider)
             except InterruptedError:
                 return
+            except APIError as exc:
+                self.log(f"[!] {exc}")
+                if not exc.retryable:
+                    break
             except (requests.RequestException, KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
-                self.log(f"[!] Trends request failed ({attempt + 1}/3): {exc}")
+                self.log(f"[!] Trends request failed ({attempt + 1}/3): {safe_api_error(exc, api_key)}")
             if attempt < 2 and self.trends_stop.wait(delay):
                 return
 
@@ -3163,15 +3243,15 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             if not target_dir: 
                 return 
  
-        txt_path = Path(target_dir) / f"trendy_fotobank_{time.strftime('%Y-%m-%d')}.txt" 
+        txt_path = Path(target_dir) / f"trendy_fotobank_{time.strftime('%Y-%m-%d_%H-%M-%S')}.txt"
  
         try: 
-            with open(txt_path, "w", encoding="utf-8") as f: 
+            with tempfile.TemporaryDirectory(dir=target_dir, prefix=".trends-") as work:
+                staged = Path(work) / "trends.txt"
+                lines = []
                 header_text = "AI-GENERATED MICROSTOCK IDEAS (NOT LIVE MARKET DATA) - Exported: " if self.language.get() == "English" else "NÁPADY AI PRO FOTOBANKY (NEJDE O ŽIVÁ TRŽNÍ DATA) - Exportováno: "
-                f.write( 
-                    f"{header_text}{time.strftime('%Y-%m-%d %H:%M:%S')}\n" 
-                ) 
-                f.write("=" * 75 + "\n\n") 
+                lines.append(f"{header_text}{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                lines.append("=" * 75 + "\n\n")
  
                 current_platform = "" 
                 for item in items: 
@@ -3180,9 +3260,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
                     if plat != current_platform: 
                         current_platform = plat 
-                        f.write(f"\n--- {current_platform.upper()} ---\n") 
+                        lines.append(f"\n--- {current_platform.upper()} ---\n")
  
-                    f.write(f"  • {phrase}\n") 
+                    lines.append(f"  • {phrase}\n")
+                staged.write_text("".join(lines), encoding="utf-8")
+                txt_path = publish_unique(staged, txt_path)
  
             messagebox.showinfo( 
                 "Export completed" if self.language.get() == "English" else "Export dokončen", 

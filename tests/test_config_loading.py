@@ -21,7 +21,7 @@ class ConfigLanguageTests(unittest.TestCase):
         variables = {n.args[1].attr for n in ast.walk(loader)
                      if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                      and n.func.id == "apply"}
-        variables.update({"api_key", "selected_folder", "image_output_folder"})
+        variables.update({"selected_folder", "image_output_folder"})
         interpreter = tk.Tcl()
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder) / "settings.json"
@@ -32,6 +32,7 @@ class ConfigLanguageTests(unittest.TestCase):
                 DEFAULT_ONLINE_METADATA_PROFILE="default",
                 OFFLINE_METADATA_MODELS={"metadata": "model"},
                 ONLINE_UPSCALE_MODELS={"upscale": "model"},
+                ONLINE_IMAGE_MODELS={"Stability AI": {}},
                 OFFLINE_IMAGE_MODELS={"image": "model"},
             )
             exec(compile(ast.Module(body=[loader], type_ignores=[]), str(source), "exec"), namespace)

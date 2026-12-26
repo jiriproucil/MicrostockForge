@@ -26,24 +26,29 @@ IMAGE_EXTENSIONS = {
 } | RAW_EXTENSIONS
 
 
-def library_image_files(folder, extensions=IMAGE_EXTENSIONS, *, external_links=None):
+def library_image_files(folder, extensions=IMAGE_EXTENSIONS, *, external_links=None, scan_errors=None):
     folder = Path(folder).resolve()
     sources = {}
     for entry in folder.iterdir():
         if entry.suffix.lower() not in extensions:
             continue
-        source = entry
-        if entry.is_symlink():
-            try:
-                source = entry.resolve()
-            except (OSError, RuntimeError):
-                source = None
-            if source is None or source.parent != folder or not source.is_file():
-                if external_links is not None:
-                    external_links[entry] = source
+        try:
+            source = entry
+            if entry.is_symlink():
+                try:
+                    source = entry.resolve()
+                except (OSError, RuntimeError):
+                    source = None
+                if source is None or source.parent != folder or not source.is_file():
+                    if external_links is not None:
+                        external_links[entry] = source
+                    continue
+            elif not source.is_file():
                 continue
-        if source.is_file():
             sources[str(source)] = source
+        except OSError as exc:
+            if scan_errors is not None:
+                scan_errors.append((entry.name, str(exc)))
     return sorted(sources.values(), key=lambda p: p.name.casefold())
 
 
@@ -52,7 +57,7 @@ def interruptible_request(stop_event, request, *args, **kwargs):
     if stop_event is None:
         return request(*args, **kwargs)
     import threading
-    from concurrent.futures import Future
+    from concurrent.futures import Future, wait
 
     if stop_event.is_set():
         raise InterruptedError("Stopped")
@@ -66,10 +71,9 @@ def interruptible_request(stop_event, request, *args, **kwargs):
 
     threading.Thread(target=send, daemon=True).start()
     while not result.done():
-        if stop_event.wait(0.15):
+        wait((result,), timeout=0.15)
+        if stop_event.is_set() and not result.done():
             raise InterruptedError("Stopped")
-    if stop_event.is_set():
-        raise InterruptedError("Stopped")
     return result.result()
 
 
@@ -90,21 +94,23 @@ def release_accelerator_memory() -> None:
         torch.mps.empty_cache()
 
 
-def safe_output_path(source_path: str | Path) -> Path:
+def safe_output_path(source_path: str | Path, *, reserved=()) -> Path:
     """Return a non-existing JPG output path without touching the source file."""
     source = Path(source_path)
     output_dir = source.parent / "JPG-v3"
+    if output_dir.resolve() != source.parent.resolve() / "JPG-v3":
+        raise ValueError("Invalid JPG-v3 directory. / Neplatný cílový adresář JPG-v3.")
     output_dir.mkdir(exist_ok=True)
 
     safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "_", source.stem).strip("_") or "image"
     candidate = output_dir / f"{safe_stem}.jpg"
-    if not os.path.lexists(candidate):
+    if candidate not in reserved and not os.path.lexists(candidate):
         return candidate
 
     source_type = source.suffix.lower().lstrip(".") or "image"
     candidate = output_dir / f"{safe_stem}__{source_type}.jpg"
     counter = 2
-    while os.path.lexists(candidate):
+    while candidate in reserved or os.path.lexists(candidate):
         candidate = output_dir / f"{safe_stem}__{source_type}_{counter}.jpg"
         counter += 1
     return candidate
@@ -135,6 +141,19 @@ def publish_new_file(staged: Path, target: Path) -> None:
     staged.unlink()
 
 
+def publish_unique(staged: Path, target: Path) -> Path:
+    """Claim the name at publication time, including on concurrent exports."""
+    candidate = target
+    counter = 2
+    while True:
+        try:
+            publish_new_file(staged, candidate)
+            return candidate
+        except FileExistsError:
+            candidate = target.with_name(f"{target.stem}_{counter}{target.suffix}")
+            counter += 1
+
+
 try:
     from pi_heif import register_heif_opener
     register_heif_opener()
@@ -151,6 +170,24 @@ def open_stock_image(path):
         raise OSError("HEIC decoder unavailable. Run Start again. / Chybí dekodér HEIC. "
                       "Spusťte aplikaci přes Start. " + _HEIF_ERROR)
     return Image.open(path)
+
+
+def can_copy_rgb_jpeg(path):
+    if Path(path).suffix.lower() not in {".jpg", ".jpeg"}:
+        return False
+    with open_stock_image(path) as image:
+        return image.format == "JPEG" and image.mode == "RGB"
+
+
+def write_rgb_jpeg_copy(source, destination):
+    import shutil
+    if can_copy_rgb_jpeg(source):
+        shutil.copyfile(source, destination)
+    else:
+        with open_stock_image(source) as image:
+            rgb = profiled_rgb(upright_image(image))
+            save_stock_jpeg(rgb, destination)
+        transfer_metadata(source, destination, rgb.size)
 
 
 def upright_image(image):
@@ -177,6 +214,9 @@ def profiled_rgb(image, *, to_srgb=False):
     from PIL import ImageCms
 
     profile = image.info.get("icc_profile")
+    if image.mode in {"I;16", "I;16L", "I;16B", "I;16N"}:
+        # Direct 16-bit -> RGB conversion clips every sample above 255.
+        image = image.convert("I").point(lambda x: x * (1 / 257) + 0.5).convert("L")
     if image.mode in ("RGBA", "RGBa", "LA", "La", "PA") or "transparency" in image.info:
         from PIL import Image
 
@@ -256,7 +296,7 @@ def _find_json_object(text: str) -> dict | None:
 def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
     """Parse AI metadata from JSON first, with legacy labelled-text fallback."""
     if not isinstance(raw_data, str) or not raw_data.strip():
-        return "Untitled", "", []
+        return "", "", []
 
     # Some templates supply the opening tag in the prompt, outside decoded output.
     cleaned = raw_data.rsplit("</think>", 1)[-1].split("<think>", 1)[0].strip()
@@ -269,13 +309,16 @@ def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
 
     payload = _find_json_object(cleaned)
     if payload is not None:
-        title = str(payload.get("title", "")).strip()
-        description = str(payload.get("description", "")).strip()
+        title = payload.get("title", "")
+        description = payload.get("description", "")
+        if not isinstance(title, str) or not isinstance(description, str) or not title.strip():
+            return "", "", []
+        title, description = title.strip(), description.strip()
         raw_keywords = payload.get("keywords", [])
         if isinstance(raw_keywords, str):
             keywords = re.split(r"[,;\n]+", raw_keywords)
-        elif isinstance(raw_keywords, list):
-            keywords = [str(item) for item in raw_keywords]
+        elif isinstance(raw_keywords, list) and all(isinstance(item, str) for item in raw_keywords):
+            keywords = raw_keywords
     else:
         field_pattern = r"{label}:\s*(.*?)(?=\s+(?:Title|Description|Keywords):|\Z)"
 
@@ -283,7 +326,7 @@ def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
             match = re.search(field_pattern.format(label=re.escape(label)), cleaned, re.I | re.S)
             return match.group(1).strip() if match else default
 
-        title = field("Title", "Untitled")
+        title = field("Title")
         description = field("Description", "")
         keywords = re.split(r"[,;\n]+", field("Keywords", ""))
 
@@ -296,7 +339,9 @@ def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
             unique_keywords.append(normalized)
             seen.add(key)
 
-    return (title or "Untitled")[:70], description[:250], unique_keywords[:50]
+    if not title:
+        return "", "", []
+    return title[:70], description[:250], unique_keywords[:50]
 
 
 # --- 2.2: API rate-limit helpers -------------------------------------------------
@@ -422,17 +467,32 @@ def write_stock_csv_files(records, output_dir: str | Path, timestamp: str) -> li
         return []
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
-    for agency in CSV_FORMATS:
-        target = output_dir / f"metadata_{agency}_{timestamp}.csv"
-        counter = 2
-        while target.exists():
-            target = output_dir / f"metadata_{agency}_{timestamp}_{counter}.csv"
-            counter += 1
-        with open(target, "w", newline="", encoding="utf-8") as handle:
-            csv.writer(handle, quoting=csv.QUOTE_MINIMAL).writerows(stock_csv_rows(records, agency))
-        written.append(target)
-    return written
+    written = {}
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".csv-") as work:
+        staged = []
+        for agency in CSV_FORMATS:
+            candidate = Path(work) / f"metadata_{agency}_{timestamp}.csv"
+            with candidate.open("x", newline="", encoding="utf-8") as handle:
+                csv.writer(handle).writerows(stock_csv_rows(records, agency))
+                handle.flush()
+                os.fsync(handle.fileno())
+            staged.append(candidate)
+        try:
+            for candidate in staged:
+                target = publish_unique(candidate, output_dir / candidate.name)
+                written[target] = target.stat()
+        except Exception:
+            for target, original in written.items():
+                try:
+                    current = target.lstat()
+                    if (os.path.samestat(current, original)
+                            and current.st_mtime_ns == original.st_mtime_ns
+                            and current.st_size == original.st_size):
+                        target.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+    return list(written)
 
 
 def _trend_rows_from_items(items) -> list[tuple[str, str]]:
