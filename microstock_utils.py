@@ -10,6 +10,23 @@ from pathlib import Path
 from typing import Callable
 
 
+def release_accelerator_memory() -> None:
+    """Collect released models before returning unused CUDA/MPS memory."""
+    import gc
+    import sys
+
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    cuda = getattr(torch, "cuda", None)
+    if cuda is not None and cuda.is_available():
+        cuda.empty_cache()
+    mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
+    if mps_backend is not None and mps_backend.is_available():
+        torch.mps.empty_cache()
+
+
 def safe_output_path(source_path: str | Path) -> Path:
     """Return a non-existing JPG output path without touching the source file."""
     source = Path(source_path)
@@ -191,6 +208,123 @@ def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
             seen.add(key)
 
     return (title or "Untitled")[:70], description[:250], unique_keywords[:50]
+
+
+# --- 2.2: API rate-limit helpers -------------------------------------------------
+
+
+def parse_retry_delay(response_text: str | None = None, headers=None, default: float = 20.0,
+                      maximum: float = 300.0) -> float:
+    """Return how many seconds to wait after an HTTP 429 response.
+
+    Gemini sends ``RetryInfo.retryDelay`` (for example ``"17s"``) in the JSON body;
+    OpenAI and others send ``retry-after`` / ``retry-after-ms`` headers. The result is
+    clamped to ``1..maximum`` and falls back to ``default`` when nothing usable exists.
+    """
+    delay: float | None = None
+    if headers:
+        lowered = {str(k).lower(): v for k, v in dict(headers).items()}
+        try:
+            if "retry-after-ms" in lowered:
+                delay = float(lowered["retry-after-ms"]) / 1000.0
+            elif "retry-after" in lowered:
+                delay = float(lowered["retry-after"])
+        except (TypeError, ValueError):
+            delay = None
+    if delay is None and response_text:
+        match = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', response_text)
+        if match:
+            delay = float(match.group(1))
+    if delay is None:
+        delay = default
+    return max(1.0, min(float(delay), maximum))
+
+
+class RequestPacer:
+    """Keep a minimum interval between API calls so a free tier is not exceeded.
+
+    ``wait`` returns ``False`` when ``stop_event`` was set while waiting.
+    """
+
+    def __init__(self, min_interval: float, clock: Callable[[], float] | None = None):
+        import time as _time
+
+        self.min_interval = max(0.0, float(min_interval))
+        self._clock = clock or _time.monotonic
+        self._last: float | None = None
+
+    def wait(self, stop_event=None, sleep: Callable[[float], object] | None = None) -> bool:
+        import time as _time
+
+        if self._last is not None:
+            remaining = self.min_interval - (self._clock() - self._last)
+            if remaining > 0:
+                if stop_event is not None:
+                    if stop_event.wait(remaining):
+                        return False
+                else:
+                    (sleep or _time.sleep)(remaining)
+        self._last = self._clock()
+        return True
+
+
+# --- 2.2: stock agency CSV export -----------------------------------------------
+
+CSV_FORMATS = {
+    "adobe_stock": ["Filename", "Title", "Keywords", "Category", "Releases"],
+    "shutterstock": [
+        "Filename", "Description", "Keywords", "Categories",
+        "Editorial", "Mature content", "illustration",
+    ],
+}
+
+
+def _csv_text(value: str) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def stock_csv_rows(records, agency: str) -> list[list[str]]:
+    """Build CSV rows (header first) for one agency from metadata records.
+
+    Each record is a mapping with ``filename``, ``title``, ``description`` and
+    ``keywords`` (list of strings).
+    """
+    if agency not in CSV_FORMATS:
+        raise ValueError(f"Unknown CSV format: {agency}")
+    rows = [list(CSV_FORMATS[agency])]
+    for record in records:
+        filename = Path(str(record["filename"])).name
+        title = _csv_text(record.get("title"))
+        description = _csv_text(record.get("description")) or title
+        cleaned = (_csv_text(str(k).replace(",", " ")) for k in record.get("keywords", []))
+        keywords = ", ".join(k for k in cleaned if k)
+        if agency == "adobe_stock":
+            rows.append([filename, title[:200], keywords, "", ""])
+        else:
+            rows.append([filename, description[:200], keywords, "", "no", "no", "no"])
+    return rows
+
+
+def write_stock_csv_files(records, output_dir: str | Path, timestamp: str) -> list[Path]:
+    """Write one CSV per agency into ``output_dir``; existing files are never overwritten."""
+    import csv
+
+    records = list(records)
+    if not records:
+        return []
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for agency in CSV_FORMATS:
+        target = output_dir / f"metadata_{agency}_{timestamp}.csv"
+        counter = 2
+        while target.exists():
+            target = output_dir / f"metadata_{agency}_{timestamp}_{counter}.csv"
+            counter += 1
+        with open(target, "w", newline="", encoding="utf-8") as handle:
+            csv.writer(handle, quoting=csv.QUOTE_MINIMAL).writerows(stock_csv_rows(records, agency))
+        written.append(target)
+    return written
 
 
 def _trend_rows_from_items(items) -> list[tuple[str, str]]:

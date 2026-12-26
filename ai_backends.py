@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from PIL import Image
+from microstock_utils import release_accelerator_memory
 
 
 OFFLINE_METADATA_MODELS = {
@@ -131,6 +132,7 @@ class OfflineMetadataGenerator:
         key = (model_id, device_choice)
         if self._model is not None and self._model_key == key:
             return
+        self.release()
         try:
             import torch
             from transformers import AutoProcessor
@@ -171,6 +173,14 @@ class OfflineMetadataGenerator:
         model.eval()
         self._model, self._processor = model, processor
         self._model_key, self._device = key, device
+
+    def release(self):
+        """Drop model references before releasing the accelerator cache."""
+        self._model = None
+        self._processor = None
+        self._model_key = None
+        self._device = "cpu"
+        release_accelerator_memory()
 
     def analyze(self, image_path: str | Path, model_choice: str, device_choice: str = "Auto") -> str:
         self._load(model_choice, device_choice)

@@ -3,7 +3,7 @@ name: Linux runtime check
 on:
   workflow_dispatch:
   push:
-    branches: ["main", "v2.1"]
+    branches: ["main", "v2.1", "v2.2"]
     paths: ["Start.sh", "install_dependencies.py", "requirements.txt", "app.py", "ai_backends.py", "offline_image_generator.py", "microstock_utils.py", "tests/**", ".github/workflows/linux.yml"]
 
 permissions:

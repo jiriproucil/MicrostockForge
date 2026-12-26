@@ -3,7 +3,7 @@ name: Refresh UI screenshots
 on:
   workflow_dispatch:
   push:
-    branches: ["main", "v2.1"]
+    branches: ["main", "v2.*"]
     paths: ["app.py", "scripts/capture_screenshots.py", ".github/workflows/screenshots.yml"]
 
 permissions:
@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Read application version
+        id: version
+        run: echo "app=$(sed -n 's/^APP_VERSION = "\([^"]*\)".*/\1/p' app.py)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -28,5 +31,5 @@ jobs:
           xvfb-run -a -s "-screen 0 1600x1200x24" python scripts/capture_screenshots.py
       - uses: actions/upload-artifact@v4
         with:
-          name: MicrostockForge-v2.1-screenshots
+          name: MicrostockForge-v${{ steps.version.outputs.app }}-screenshots
           path: screenshot/

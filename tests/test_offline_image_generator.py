@@ -1,5 +1,8 @@
 import tempfile
 import unittest
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 
 from PIL import Image
@@ -100,6 +103,36 @@ class OfflineImageGeneratorHelpersTests(unittest.TestCase):
         self.assertEqual(captured["guidance_scale"], 0.0)
         self.assertEqual(captured["max_sequence_length"], 256)
         self.assertNotIn("negative_prompt", captured)
+
+    def test_switching_flux_profiles_reloads_but_same_profile_reuses_pipeline(self):
+        source = "black-forest-labs/FLUX.1-schnell"
+        factory = MagicMock()
+        factory.from_pretrained.side_effect = lambda *a, **kw: MagicMock()
+        torch = MagicMock()
+        torch.cuda.get_device_properties.return_value.total_memory = 40 * 1024**3
+        modules = {
+            "diffusers": SimpleNamespace(
+                FluxPipeline=factory, FluxTransformer2DModel=MagicMock(),
+                BitsAndBytesConfig=MagicMock(),
+            ),
+            "transformers": SimpleNamespace(
+                T5EncoderModel=MagicMock(), BitsAndBytesConfig=MagicMock(),
+            ),
+            "bitsandbytes": SimpleNamespace(),
+        }
+        generator = OfflineImageGenerator()
+        generator._import_runtime = lambda: (torch, factory)
+        with patch.dict(sys.modules, modules), patch("offline_image_generator.release_accelerator_memory"):
+            standard = generator._load_pipeline(source, "cuda", False)
+            self.assertIs(generator._load_pipeline(source, "cuda", False), standard)
+            quantized = generator._load_pipeline("flux-bnb4://" + source, "cuda", False)
+            self.assertIsNot(quantized, standard)
+            self.assertIs(generator._load_pipeline("flux-bnb4://" + source, "cuda", False), quantized)
+            standard_again = generator._load_pipeline(source, "cuda", False)
+            self.assertIsNot(standard_again, quantized)
+        self.assertEqual(factory.from_pretrained.call_count, 3)
+        self.assertIn("transformer", factory.from_pretrained.call_args_list[1].kwargs)
+        self.assertNotIn("transformer", factory.from_pretrained.call_args_list[2].kwargs)
 
     def test_output_names_are_portable_and_never_overwrite(self):
         self.assertEqual(prompt_slug("  Red fox, winter!  "), "red_fox_winter")

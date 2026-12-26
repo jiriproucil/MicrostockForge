@@ -10,6 +10,7 @@ import re
 import time
 from pathlib import Path
 from typing import Callable
+from microstock_utils import release_accelerator_memory
 
 
 DEFAULT_MODEL = "stabilityai/stable-diffusion-xl-base-1.0"
@@ -107,7 +108,7 @@ class OfflineImageGenerator:
     def __init__(self, logger: Callable[[str], None] | None = None):
         self.logger = logger or (lambda _message: None)
         self._pipeline = None
-        self._pipeline_key: tuple[str, str, bool] | None = None
+        self._pipeline_key: tuple[str, str, bool, bool] | None = None
         self._torch = None
 
     def _import_runtime(self):
@@ -166,7 +167,7 @@ class OfflineImageGenerator:
                 "FLUX.1 Schnell Standard and use MPS."
             )
 
-        key = (source, device, bool(offline_only))
+        key = (source, device, bool(offline_only), flux_4bit)
         if self._pipeline is not None and self._pipeline_key == key:
             return self._pipeline
 
@@ -358,7 +359,5 @@ class OfflineImageGenerator:
         """Release the current pipeline and any CUDA cache."""
         self._pipeline = None
         self._pipeline_key = None
-        torch = self._torch
-        if torch is not None and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_accelerator_memory()
 

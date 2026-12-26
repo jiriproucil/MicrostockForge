@@ -47,15 +47,25 @@ from basicsr.archs.srvgg_arch import SRVGGNetCompact
 from gfpgan import GFPGANer 
 from queue import Empty, Queue 
 from microstock_utils import (
+    RequestPacer,
     blend_face_restoration,
     canonical_compute_engine,
     parse_metadata_response,
+    parse_retry_delay,
     parse_trend_rows,
     read_embedded_metadata,
+    release_accelerator_memory,
     safe_output_path,
     write_embedded_metadata,
     write_json_atomic,
+    write_stock_csv_files,
 )
+
+# 2.2: pacing and retry policy for online metadata.
+GEMINI_MIN_REQUEST_INTERVAL = 4.0   # 15 requests/minute free tier -> one request every 4 s
+API_ATTEMPTS_PER_REQUEST = 5
+FAILED_FILE_RETRY_ROUNDS = 3        # extra passes over failed files at the end of a batch
+FAILED_FILE_RETRY_PAUSE = 60        # seconds before each extra pass (per-minute quota resets)
 from offline_image_generator import (
     DEFAULT_MODEL,
     OfflineImageGenerator,
@@ -105,7 +115,7 @@ ACCENT_BLUE_HOVER = "#2563eb"
 SIDEBAR_BG = ("#f1f5f9", "#0f172a")
 CARD_BG = ("#ffffff", "#1e293b")
 CARD_BORDER = ("#e2e8f0", "#334155")
-APP_VERSION = "2.1.1" 
+APP_VERSION = "2.2" 
 APP_AUTHOR = "jiriproucil <j.proucil@gmail.com>"
 DEFAULT_ONLINE_METADATA_PROFILE = f"Google Gemini | {DEFAULT_ONLINE_METADATA_MODEL}"
 
@@ -157,6 +167,16 @@ TRANSLATIONS = {
         
         "btn_start_action": "START ACTION",
         "btn_working": "Working on tasks...",
+        "btn_stop": "STOP",
+        "btn_stopping": "Stopping...",
+        "log_stop_requested": "[■] Stop requested. Processing stops after the current step; finished files are kept.",
+        "log_stopped": "Stopped by user: {} file(s) were not processed.",
+        "log_retry_round": "\n>> Retry round {}/{}: {} failed file(s) will be processed again in {} s...",
+        "log_retry_metadata_only": "   (upscaled JPG already exists - only metadata is retried)",
+        "log_still_failed": "[!] Still failed after all retry rounds:",
+        "log_csv_written": "[OK] CSV for stock agencies saved: {}",
+        "log_csv_failed": "[!] CSV export failed: {}",
+        "log_rate_wait": "   [i] {} rate limit (429) - waiting {} s as requested by the API (attempt {}/{})...",
         
         "card_activity_log_title": "Activity Log",
         "card_activity_log_sub": "Processing output and API messages",
@@ -395,6 +415,16 @@ TRANSLATIONS = {
         
         "btn_start_action": "SPUSTIT AKCI",
         "btn_working": "Zpracovávám úlohy...",
+        "btn_stop": "STOP",
+        "btn_stopping": "Zastavuji...",
+        "log_stop_requested": "[■] Požadavek na zastavení. Zpracování skončí po aktuálním kroku, hotové soubory zůstanou.",
+        "log_stopped": "Zastaveno uživatelem: {} soubor(ů) nebylo zpracováno.",
+        "log_retry_round": "\n>> Opakování {}/{}: {} neúspěšných souborů se zpracuje znovu za {} s...",
+        "log_retry_metadata_only": "   (zvětšený JPG už existuje - opakují se jen metadata)",
+        "log_still_failed": "[!] Ani po všech opakováních se nepodařilo zpracovat:",
+        "log_csv_written": "[OK] CSV pro fotobanky uloženo: {}",
+        "log_csv_failed": "[!] Export CSV se nezdařil: {}",
+        "log_rate_wait": "   [i] {} limit požadavků (429) - čekám {} s podle pokynu API (pokus {}/{})...",
         
         "card_activity_log_title": "Provozní deník",
         "card_activity_log_sub": "Výstupy zpracování a zprávy z API",
@@ -795,6 +825,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             variable.trace_add("write", self.save_config)
  
         self.processing = False 
+        self.stop_event = threading.Event()
+        self.gemini_pacer = RequestPacer(GEMINI_MIN_REQUEST_INTERVAL)
         self.running_trends = False 
         self.generating_images = False
         self.image_generator = None
@@ -1332,6 +1364,21 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             command=self.start_processing_thread, 
         ) 
         self.start_btn.pack(fill="x", pady=(20, 10)) 
+
+        self.stop_btn = ctk.CTkButton(
+            self.work_scroll,
+            text="STOP",
+            height=36,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+            text_color="white",
+            text_color_disabled=("gray55", "gray55"),
+            corner_radius=10,
+            state="disabled",
+            command=self.request_stop,
+        )
+        self.stop_btn.pack(fill="x", pady=(0, 10))
  
         # Progress bar + percent label: side-by-side layout with transparent background
         # to avoid overlapping and visible background box artifacts.
@@ -2628,6 +2675,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.start_btn.configure(text=t["btn_working"])
         else:
             self.start_btn.configure(text=t["btn_start_action"])
+        if hasattr(self, "stop_btn"):
+            self.stop_btn.configure(
+                text=t["btn_stopping"] if self.processing and self.stop_event.is_set() else t["btn_stop"]
+            )
 
         self.log_card.update_title_and_subtitle(t["card_activity_log_title"], t["card_activity_log_sub"])
         
@@ -2746,10 +2797,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self._set_aside_broken_config(ex)
             return
 
-        def apply(key, variable, default):
+        def apply(key, variable, default, *, allowed=None):
             """Load one setting; a bad value falls back to the default, never to a crash."""
             value = data.get(key, default)
             if value is None or isinstance(value, (dict, list)):
+                value = default
+            if allowed is not None and (not isinstance(value, str) or value not in allowed):
                 value = default
             try:
                 variable.set(value)
@@ -2765,7 +2818,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         # half-loaded mix of saved values and defaults.
         self._loading_config = True
         try:
-            apply("language", self.language, "English")
+            apply("language", self.language, "English", allowed=TRANSLATIONS)
             apply("ai_provider", self.ai_provider, "Google Gemini")
             provider_is_gemini = self.ai_provider.get() == "Google Gemini"
             legacy_key = data.get("api_key", "")
@@ -2954,13 +3007,179 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             return
 
         self.processing = True 
+        self.stop_event.clear()
         self.set_status(self.t("status_processing"), ("#fdebd0", "#4a3b1e")) 
         self.run_on_ui(lambda: self.start_btn.configure( 
             state="disabled", text=self.t("btn_working"), fg_color="gray" 
         )) 
+        self.run_on_ui(lambda: self.stop_btn.configure(state="normal", text=self.t("btn_stop")))
         threading.Thread(target=self.process_worker, args=(options,), daemon=True).start() 
  
-    def process_worker(self, options): 
+    def _load_upscale_engines(self, options, upscale_model_choice):
+        selected_engine = options["compute_engine"]
+        target_device = "cpu"
+        use_half = False
+
+        if selected_engine == "Auto":
+            if torch.cuda.is_available():
+                target_device = "cuda"
+                use_half = True
+            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                target_device = "mps"
+                use_half = False
+            else:
+                target_device = "cpu"
+        elif selected_engine == "CUDA (Nvidia GPU)":
+            target_device = "cuda"
+            use_half = True
+        elif selected_engine == "MPS (Apple)":
+            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                target_device = "mps"
+                use_half = False
+            else:
+                self.log("[!] MPS (Apple Silicon) is not available on this system. Falling back to Auto...")
+                if torch.cuda.is_available():
+                    target_device = "cuda"
+                    use_half = True
+                else:
+                    target_device = "cpu"
+                    use_half = False
+        elif selected_engine == "CPU":
+            target_device = "cpu"
+            use_half = False
+        elif selected_engine == "NPU / AMD (DirectML)":
+            try:
+                import torch_directml
+                target_device = torch_directml.device()
+                use_half = False
+            except ImportError:
+                self.log("[!] torch-directml module is not installed. For NPU support, enter in terminal: pip install torch-directml")
+                self.log("[!] Falling back to CPU...")
+                target_device = "cpu"
+                use_half = False
+
+        self.log(f">> Starting AI engines on unit: {target_device}...")
+        try:
+            selected_model = upscale_model_choice
+            current_scale = 4
+
+            if selected_model == "RealESRGAN_x2plus":
+                current_scale = 2
+                model_architecture = RRDBNet(
+                    num_in_ch=3,
+                    num_out_ch=3,
+                    num_feat=64,
+                    num_block=23,
+                    num_grow_ch=32,
+                    scale=2,
+                )
+                upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
+            elif selected_model == "RealESRNet_x4plus":
+                current_scale = 4
+                model_architecture = RRDBNet(
+                    num_in_ch=3,
+                    num_out_ch=3,
+                    num_feat=64,
+                    num_block=23,
+                    num_grow_ch=32,
+                    scale=4,
+                )
+                upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.1/RealESRNet_x4plus.pth"
+            elif selected_model in ["realesr-general-x4v3", "realesr-general-wdn-x4v3"]:
+                current_scale = 4
+                model_architecture = SRVGGNetCompact(
+                    num_in_ch=3,
+                    num_out_ch=3,
+                    num_feat=64,
+                    num_conv=32,
+                    upscale=4,
+                    act_type='prelu'
+                )
+                if selected_model == "realesr-general-wdn-x4v3":
+                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth"
+                else:
+                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
+            elif selected_model == "RealESRGAN_x4plus_anime_6B":
+                current_scale = 4
+                model_architecture = RRDBNet(
+                    num_in_ch=3,
+                    num_out_ch=3,
+                    num_feat=64,
+                    num_block=6,
+                    num_grow_ch=32,
+                    scale=4
+                )
+                upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth"
+            else: # Default: RealESRGAN_x4plus
+                current_scale = 4
+                model_architecture = RRDBNet(
+                    num_in_ch=3,
+                    num_out_ch=3,
+                    num_feat=64,
+                    num_block=23,
+                    num_grow_ch=32,
+                    scale=4,
+                )
+                upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
+
+            selected_tile = options["tile_size"]
+            if "128" in selected_tile:
+                tile_val = 128
+            elif "512" in selected_tile:
+                tile_val = 512
+            else:
+                tile_val = 256
+
+            upsampler = RealESRGANer(
+                scale=current_scale,
+                model_path=upscale_model_path,
+                model=model_architecture,
+                tile=tile_val,
+                tile_pad=10,
+                pre_pad=0,
+                half=use_half,
+                device=target_device,
+            )
+            if self.stop_event.is_set():
+                return upsampler, None
+            # Strength 0 means "no face restoration": skip loading GFPGAN entirely.
+            face_enhancer = None if options["face_fix_weight"] <= 0 else GFPGANer(
+                model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
+                upscale=1,
+                arch="clean",
+                channel_multiplier=2,
+                device=target_device,
+            )
+            self.log(self.t("log_engines_ready").format(target_device))
+        except Exception as ex:
+            self.log(self.t("log_engines_failed").format(target_device, ex))
+            raise
+
+        return upsampler, face_enhancer
+
+    def _release_models(self):
+        if self.image_generator is not None:
+            self.image_generator.release()
+        if self.offline_metadata_generator is not None:
+            self.offline_metadata_generator.release()
+        release_accelerator_memory()
+
+    def process_worker(self, options):
+        # Cleanup must run on success, STOP, model-load failure and unexpected errors.
+        success = False
+        try:
+            self._release_models()
+            if not self.stop_event.is_set():
+                success = self._process_worker(options)
+        except Exception as exc:
+            self.log(f"[!] Processing failed: {exc}")
+        finally:
+            try:
+                self._release_models()
+            finally:
+                self.reset_ui(success=bool(success))
+
+    def _process_worker(self, options):
         mode = options["mode"]
         folder = options["folder"]
         language = options["language"]
@@ -2979,7 +3198,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             final_model = options["custom_model"]
             if not final_model: 
                 self.log(f"[!] {self.t('msg_error_custom_model')}") 
-                self.reset_ui() 
                 return 
  
         if use_metadata:
@@ -2999,146 +3217,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 f">> {'Metadata profile' if language == 'English' else 'Profil metadat'}: "
                 f"[{metadata_mode} / {provider}] -> [{final_model}]"
             )
- 
-        upsampler, face_enhancer = (None, None) 
-        if use_upscale and upscale_mode == "Offline": 
-            selected_engine = options["compute_engine"]
-            target_device = "cpu" 
-            use_half = False 
- 
-            if selected_engine == "Auto": 
-                if torch.cuda.is_available(): 
-                    target_device = "cuda" 
-                    use_half = True 
-                elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available(): 
-                    target_device = "mps" 
-                    use_half = False 
-                else: 
-                    target_device = "cpu" 
-            elif selected_engine == "CUDA (Nvidia GPU)": 
-                target_device = "cuda" 
-                use_half = True 
-            elif selected_engine == "MPS (Apple)": 
-                if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                    target_device = "mps" 
-                    use_half = False 
-                else:
-                    self.log("[!] MPS (Apple Silicon) is not available on this system. Falling back to Auto...")
-                    if torch.cuda.is_available():
-                        target_device = "cuda"
-                        use_half = True
-                    else:
-                        target_device = "cpu"
-                        use_half = False 
-            elif selected_engine == "CPU": 
-                target_device = "cpu" 
-                use_half = False 
-            elif selected_engine == "NPU / AMD (DirectML)": 
-                try: 
-                    import torch_directml 
-                    target_device = torch_directml.device() 
-                    use_half = False 
-                except ImportError: 
-                    self.log("[!] torch-directml module is not installed. For NPU support, enter in terminal: pip install torch-directml") 
-                    self.log("[!] Falling back to CPU...") 
-                    target_device = "cpu" 
-                    use_half = False 
- 
-            self.log(f">> Starting AI engines on unit: {target_device}...") 
-            try: 
-                selected_model = upscale_model_choice
-                current_scale = 4
-                 
-                if selected_model == "RealESRGAN_x2plus":
-                    current_scale = 2
-                    model_architecture = RRDBNet( 
-                        num_in_ch=3, 
-                        num_out_ch=3, 
-                        num_feat=64, 
-                        num_block=23, 
-                        num_grow_ch=32, 
-                        scale=2, 
-                    ) 
-                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
-                elif selected_model == "RealESRNet_x4plus":
-                    current_scale = 4
-                    model_architecture = RRDBNet( 
-                        num_in_ch=3, 
-                        num_out_ch=3, 
-                        num_feat=64, 
-                        num_block=23, 
-                        num_grow_ch=32, 
-                        scale=4, 
-                    ) 
-                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.1/RealESRNet_x4plus.pth"
-                elif selected_model in ["realesr-general-x4v3", "realesr-general-wdn-x4v3"]: 
-                    current_scale = 4
-                    model_architecture = SRVGGNetCompact( 
-                        num_in_ch=3,  
-                        num_out_ch=3,  
-                        num_feat=64,  
-                        num_conv=32,  
-                        upscale=4,  
-                        act_type='prelu' 
-                    ) 
-                    if selected_model == "realesr-general-wdn-x4v3":
-                        upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth"
-                    else:
-                        upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth" 
-                elif selected_model == "RealESRGAN_x4plus_anime_6B": 
-                    current_scale = 4
-                    model_architecture = RRDBNet( 
-                        num_in_ch=3,  
-                        num_out_ch=3,  
-                        num_feat=64,  
-                        num_block=6,  
-                        num_grow_ch=32,  
-                        scale=4 
-                    ) 
-                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth" 
-                else: # Default: RealESRGAN_x4plus 
-                    current_scale = 4
-                    model_architecture = RRDBNet( 
-                        num_in_ch=3, 
-                        num_out_ch=3, 
-                        num_feat=64, 
-                        num_block=23, 
-                        num_grow_ch=32, 
-                        scale=4, 
-                    ) 
-                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth" 
- 
-                selected_tile = options["tile_size"]
-                if "128" in selected_tile: 
-                    tile_val = 128 
-                elif "512" in selected_tile: 
-                    tile_val = 512 
-                else: 
-                    tile_val = 256 
-  
-                upsampler = RealESRGANer( 
-                    scale=current_scale, 
-                    model_path=upscale_model_path, 
-                    model=model_architecture, 
-                    tile=tile_val, 
-                    tile_pad=10, 
-                    pre_pad=0, 
-                    half=use_half, 
-                    device=target_device, 
-                ) 
-                # Strength 0 means "no face restoration": skip loading GFPGAN entirely.
-                face_enhancer = None if options["face_fix_weight"] <= 0 else GFPGANer( 
-                    model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth", 
-                    upscale=1, 
-                    arch="clean", 
-                    channel_multiplier=2, 
-                    device=target_device, 
-                ) 
-                self.log(self.t("log_engines_ready").format(target_device)) 
-            except Exception as ex: 
-                self.log(self.t("log_engines_failed").format(target_device, ex)) 
-                self.reset_ui() 
-                return 
  
         try: 
             multiplier_val = float(options["upscale_multiplier"].replace("x", "")) 
@@ -3184,28 +3262,40 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     self.log(f"   [OK] Created: {target}")
             except Exception as exc:
                 self.log(f"[!] Image creation failed: {exc}")
-                self.reset_ui()
                 return
+            finally:
+                if self.image_generator is not None:
+                    self.image_generator.release()
  
+        if self.stop_event.is_set():
+            self.log(self.t("log_stopped").format(0))
+            return
+
         files = self.collect_image_files(folder) 
         total_files = len(files) 
-        self.total_files = total_files
+        self.total_files = total_files * (2 if use_metadata else 1)
         if total_files == 0: 
             self.log("[!] " + ("No supported image files found in the selected folder." if language == "English" else "Ve vybrané složce nebyly nalezeny žádné podporované soubory obrázků.")) 
-            self.reset_ui() 
             return 
  
         self.log(self.t("log_found_images").format(total_files)) 
-        succeeded = 0
-        failed = 0
-        for i, f_path in enumerate(files): 
-            try:
-                self.current_base_progress = i / total_files 
-                self.log(f"\n[{i+1}/{total_files}] {self.t('log_file_start')}{f_path.name}") 
-                self.set_progress(self.current_base_progress) 
- 
-                current_file = self.gui_process_image_ai( 
-                    f_path,
+
+        # Every file keeps its own state so a retry never repeats finished work:
+        # if the upscaled JPG was already saved, only the metadata step runs again.
+        states = [{"source": f_path, "output": None, "done": False} for f_path in files]
+        metadata_records = []
+
+        def update_batch_progress():
+            completed_steps = sum(st["output"] is not None for st in states)
+            if use_metadata:
+                completed_steps += sum(st["done"] for st in states)
+            self.current_base_progress = completed_steps / self.total_files
+            self.set_progress(self.current_base_progress)
+
+        def prepare_one(state, upsampler, face_enhancer):
+            if state["output"] is None:
+                state["output"] = self.gui_process_image_ai( 
+                    state["source"],
                     use_upscale,
                     upsampler,
                     face_enhancer,
@@ -3217,42 +3307,136 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         "model": upscale_model_choice,
                     } if use_upscale and upscale_mode == "Online" else None,
                 ) 
- 
-                if use_metadata: 
-                    self.log(self.t("log_gen_tags").format(provider)) 
-                    if metadata_mode == "Offline":
-                        if self.offline_metadata_generator is None:
-                            self.offline_metadata_generator = OfflineMetadataGenerator(logger=self.log)
-                        raw_ai = self.offline_metadata_generator.analyze(
-                            current_file, final_model, options["compute_engine"]
+
+        def process_one(state):
+            if state["output"] is None or self.stop_event.is_set():
+                return
+            current_file = state["output"]
+
+            if use_metadata: 
+                self.log(self.t("log_gen_tags").format(provider)) 
+                if metadata_mode == "Offline":
+                    if self.offline_metadata_generator is None:
+                        self.offline_metadata_generator = OfflineMetadataGenerator(logger=self.log)
+                    raw_ai = self.offline_metadata_generator.analyze(
+                        current_file, final_model, options["compute_engine"]
+                    )
+                else:
+                    raw_ai = self.gui_analyze_image_core( 
+                        current_file, 
+                        provider,
+                        api_key,
+                        final_model, 
+                    ) 
+                if self.stop_event.is_set() and not raw_ai:
+                    raise RuntimeError("stopped")
+                if not raw_ai: 
+                    raise RuntimeError(self.t("log_tags_invalid"))
+                record = self.gui_write_metadata(current_file, raw_ai)
+                if not record:
+                    raise RuntimeError("Generated metadata could not be written")
+                metadata_records.append(record)
+            state["done"] = True
+
+        def run_pass(pending, round_label=""):
+            # Finish image preparation for the batch before loading a vision model.
+            # This avoids both simultaneous models and reloading them per image.
+            to_prepare = [st for st in pending if st["output"] is None]
+            upsampler = face_enhancer = None
+            try:
+                if to_prepare and not self.stop_event.is_set():
+                    if self.offline_metadata_generator is not None:
+                        self.offline_metadata_generator.release()
+                    if use_upscale and upscale_mode == "Offline":
+                        upsampler, face_enhancer = self._load_upscale_engines(
+                            options, upscale_model_choice
                         )
-                    else:
-                        raw_ai = self.gui_analyze_image_core( 
-                            current_file, 
-                            provider,
-                            api_key,
-                            final_model, 
-                        ) 
-                    if raw_ai: 
-                        if not self.gui_write_metadata(current_file, raw_ai):
-                            raise RuntimeError("Generated metadata could not be written")
-                    else: 
-                        raise RuntimeError(self.t("log_tags_invalid"))
-                succeeded += 1
-            except Exception as loop_ex:
-                failed += 1
-                self.log(f"[!] Error processing file {f_path.name}: {loop_ex}")
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
- 
-        self.set_progress(1) 
-        summary = (
-            f"Completed: {succeeded} successful, {failed} failed."
-            if language == "English"
-            else f"Dokončeno: {succeeded} úspěšně, {failed} se nezdařilo."
-        )
+                for index, state in enumerate(to_prepare):
+                    if self.stop_event.is_set():
+                        break
+                    update_batch_progress()
+                    self.log(
+                        f"\n{round_label}[{index + 1}/{len(to_prepare)}] "
+                        f"{self.t('log_file_start')}{state['source'].name}"
+                    )
+                    try:
+                        prepare_one(state, upsampler, face_enhancer)
+                        if not use_metadata:
+                            state["done"] = True
+                    except Exception as exc:
+                        self.log(f"[!] Error processing file {state['source'].name}: {exc}")
+            finally:
+                upsampler = face_enhancer = None
+                release_accelerator_memory()
+
+            if not use_metadata:
+                return
+            for index, state in enumerate(pending):
+                if self.stop_event.is_set():
+                    return
+                update_batch_progress()
+                self.log(
+                    f"\n{round_label}[{index + 1}/{len(pending)}] "
+                    f"{self.t('log_file_start')}{state['source'].name}"
+                )
+                try:
+                    process_one(state)
+                except Exception as loop_ex:
+                    if not self.stop_event.is_set():
+                        self.log(f"[!] Error processing file {state['source'].name}: {loop_ex}")
+                    release_accelerator_memory()
+
+        try:
+            run_pass(states)
+
+            # Failed files are not skipped: they go back into a queue and are retried
+            # after a pause, so a temporary API limit or network error does not lose them.
+            for retry_round in range(1, FAILED_FILE_RETRY_ROUNDS + 1):
+                pending = [st for st in states if not st["done"]]
+                if not pending or self.stop_event.is_set():
+                    break
+                self.log(self.t("log_retry_round").format(
+                    retry_round, FAILED_FILE_RETRY_ROUNDS, len(pending), FAILED_FILE_RETRY_PAUSE))
+                if not self._pause(FAILED_FILE_RETRY_PAUSE):
+                    break
+                run_pass(pending, round_label=f"R{retry_round} ")
+        except Exception as exc:
+            # Keep completed records available for CSV export and the final summary
+            # even when a later retry cannot initialize its processing models.
+            self.log(f"[!] Processing failed: {exc}")
+
+        succeeded = sum(st["done"] for st in states)
+        stopped = self.stop_event.is_set()
+        not_done = [st for st in states if not st["done"]]
+
+        if metadata_records:
+            try:
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                csv_dir = Path(metadata_records[0]["filename"]).parent
+                for csv_path in write_stock_csv_files(metadata_records, csv_dir, stamp):
+                    self.log(self.t("log_csv_written").format(csv_path))
+            except Exception as csv_ex:
+                self.log(self.t("log_csv_failed").format(csv_ex))
+
+        self.set_progress(succeeded / total_files if stopped else 1) 
+        if stopped:
+            summary = self.t("log_stopped").format(len(not_done))
+            summary += (
+                f" ({succeeded} successful)" if language == "English" else f" ({succeeded} úspěšně)"
+            )
+        else:
+            failed = len(not_done)
+            summary = (
+                f"Completed: {succeeded} successful, {failed} failed."
+                if language == "English"
+                else f"Dokončeno: {succeeded} úspěšně, {failed} se nezdařilo."
+            )
+            if not_done:
+                self.log("\n" + self.t("log_still_failed"))
+                for st in not_done:
+                    self.log(f"   - {st['source'].name}")
         self.log("\n" + "=" * 40 + f"\n{summary}\n" + "=" * 40)
-        self.reset_ui(success=(failed == 0)) 
+        return not not_done and not stopped
         
     def load_image_path(self, file_path):
         suffix = Path(file_path).suffix.lower()
@@ -3438,9 +3622,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         ) 
  
         if provider == "Google Gemini": 
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            # Send the key in a header: a key in the URL ends up in error messages and logs.
-            gemini_headers = {"x-goog-api-key": api_key} 
+            # The key is sent in a header so it never appears in URLs, exceptions or the log.
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent" 
+            gemini_headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
             payload = { 
                 "contents": [ 
                     { 
@@ -3457,7 +3641,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 ],
                 "generationConfig": {"responseMimeType": "application/json"},
             } 
-            for attempt in range(5): 
+            for attempt in range(API_ATTEMPTS_PER_REQUEST): 
+                if not self.gemini_pacer.wait(self.stop_event):
+                    return None
                 try: 
                     response = requests.post(endpoint, headers=gemini_headers, json=payload, timeout=40) 
                     if response.status_code == 200: 
@@ -3475,20 +3661,23 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         return None 
                     
                     if response.status_code == 429:
-                        self.log(
-                            f"   [!] Gemini Rate Limit (429) reached (attempt {attempt + 1}/5). "
-                            "Sleeping 20 seconds to cool down..."
-                        )
-                        time.sleep(20)
+                        delay = parse_retry_delay(response.text, response.headers, default=20)
+                        self.log(self.t("log_rate_wait").format(
+                            "Gemini", int(round(delay)), attempt + 1, API_ATTEMPTS_PER_REQUEST))
+                        if not self._pause(delay):
+                            return None
                     else:
                         self.log(
-                            f"   [!] Gemini API error {response.status_code} (attempt {attempt + 1}/5): " 
+                            f"   [!] Gemini API error {response.status_code} "
+                            f"(attempt {attempt + 1}/{API_ATTEMPTS_PER_REQUEST}): " 
                             f"{response.text[:200]}" 
                         ) 
-                        time.sleep(5) 
+                        if not self._pause(5):
+                            return None
                 except (requests.RequestException, KeyError, IndexError, ValueError) as ex: 
-                    self.log(f"   [!] Gemini request failed (attempt {attempt + 1}/5): {ex}") 
-                    time.sleep(5) 
+                    self.log(f"   [!] Gemini request failed (attempt {attempt + 1}/{API_ATTEMPTS_PER_REQUEST}): {ex}") 
+                    if not self._pause(5):
+                        return None
         else: 
             endpoint = "https://api.openai.com/v1/chat/completions" 
             headers = { 
@@ -3514,7 +3703,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 "max_tokens": 500, 
                 "response_format": {"type": "json_object"},
             } 
-            for attempt in range(5): 
+            for attempt in range(API_ATTEMPTS_PER_REQUEST): 
+                if self.stop_event.is_set():
+                    return None
                 try: 
                     response = requests.post( 
                         endpoint, headers=headers, json=payload, timeout=40 
@@ -3530,20 +3721,23 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         return None 
                     
                     if response.status_code == 429:
-                        self.log(
-                            f"   [!] OpenAI Rate Limit (429) reached (attempt {attempt + 1}/5). "
-                            "Sleeping 20 seconds to cool down..."
-                        )
-                        time.sleep(20)
+                        delay = parse_retry_delay(response.text, response.headers, default=20)
+                        self.log(self.t("log_rate_wait").format(
+                            "OpenAI", int(round(delay)), attempt + 1, API_ATTEMPTS_PER_REQUEST))
+                        if not self._pause(delay):
+                            return None
                     else:
                         self.log(
-                            f"   [!] OpenAI API error {response.status_code} (attempt {attempt + 1}/5): " 
+                            f"   [!] OpenAI API error {response.status_code} "
+                            f"(attempt {attempt + 1}/{API_ATTEMPTS_PER_REQUEST}): " 
                             f"{response.text[:200]}" 
                         ) 
-                        time.sleep(5) 
+                        if not self._pause(5):
+                            return None
                 except (requests.RequestException, KeyError, IndexError, ValueError) as ex: 
-                    self.log(f"   [!] OpenAI request failed (attempt {attempt + 1}/5): {ex}") 
-                    time.sleep(5) 
+                    self.log(f"   [!] OpenAI request failed (attempt {attempt + 1}/{API_ATTEMPTS_PER_REQUEST}): {ex}") 
+                    if not self._pause(5):
+                        return None
         return None 
 
     def gui_write_metadata(self, image_path, raw_data): 
@@ -3551,7 +3745,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             title, description, keywords = parse_metadata_response(raw_data)
             if not keywords: 
                 self.log("   [!] No keywords found in AI response — metadata skipped.") 
-                return False
+                return None
             write_embedded_metadata(
                 image_path,
                 exif_data={
@@ -3571,11 +3765,27 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 },
             )
             self.log("   [OK] Metadata written via exiv2.")
-            return True
+            return {
+                "filename": str(image_path),
+                "title": title,
+                "description": description,
+                "keywords": list(keywords),
+            }
         except Exception as ex: 
             self.log(f"   [!] exiv2 subsystem error: {ex}") 
-            return False
+            return None
  
+    def request_stop(self):
+        if not self.processing or self.stop_event.is_set():
+            return
+        self.stop_event.set()
+        self.stop_btn.configure(state="disabled", text=self.t("btn_stopping"))
+        self.log(self.t("log_stop_requested"))
+
+    def _pause(self, seconds):
+        """Sleep that ends early when Stop is pressed. Returns False if stopped."""
+        return not self.stop_event.wait(max(0.0, float(seconds)))
+
     def reset_ui(self, success=False): 
         mode_status = { 
             "1": ("status_upscale", ("#d5e8f7", "#1e3a5f")), 
@@ -3588,6 +3798,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.start_btn.configure( 
                 state="normal", text=self.t("btn_start_action"), fg_color=ACCENT_GREEN 
             ) 
+            self.stop_btn.configure(state="disabled", text=self.t("btn_stop"))
             if success: 
                 self.status_badge.configure(text=self.t("status_done"), fg_color=("#d5f5e3", "#1e4d33")) 
             elif self.current_mode in mode_status: 
