@@ -193,6 +193,60 @@ class ImageLimitError(ValueError):
 
 JPEG_RESOLUTION = {"XResolution": "300/1", "YResolution": "300/1", "ResolutionUnit": "2"}
 
+_NON_JPEG_TIFF_TAGS = {
+    "BitsPerSample", "Compression", "PhotometricInterpretation", "SamplesPerPixel",
+    "PlanarConfiguration", "StripOffsets", "RowsPerStrip", "StripByteCounts",
+    "TileWidth", "TileLength", "TileOffsets", "TileByteCounts", "Predictor",
+    "SampleFormat", "ExtraSamples", "FillOrder", "SubIFDs", "ColorMap",
+    "TransferFunction", "InterColorProfile", "XMLPacket", "JPEGProc", "JPEGInterchangeFormat",
+    "JPEGInterchangeFormatLength", "YCbCrCoefficients", "YCbCrSubSampling",
+    "DNGVersion", "DNGBackwardVersion", "CFARepeatPatternDim", "CFAPattern",
+    "LinearizationTable", "BlackLevelRepeatDim", "BlackLevel", "WhiteLevel",
+    "DefaultScale", "DefaultCropOrigin", "DefaultCropSize", "ColorMatrix1",
+    "ColorMatrix2", "CameraCalibration1", "CameraCalibration2", "AnalogBalance",
+    "AsShotNeutral", "AsShotWhiteXY", "OpcodeList1", "OpcodeList2", "OpcodeList3",
+    "RawDataUniqueID", "OriginalRawFileData", "MaskedAreas",
+}
+
+
+def sanitize_converted_metadata(
+    exif_data: dict | None,
+    xmp_data: dict | None,
+    size: tuple[int, int],
+) -> tuple[dict | None, dict | None]:
+    """Strip stale container/thumbnail tags and update geometry & 300 DPI for a new JPEG."""
+    width, height = size
+    cleaned_exif = None
+    if exif_data:
+        cleaned_exif = {
+            k: v for k, v in exif_data.items()
+            if not k.startswith(("Exif.Thumbnail.", "Exif.SubImage", "Exif.SubThumb"))
+            and not (k.startswith("Exif.Image.") and k[len("Exif.Image."):] in _NON_JPEG_TIFF_TAGS)
+        }
+        for key, value in (("Orientation", 1), ("ImageWidth", width), ("ImageLength", height),
+                           *JPEG_RESOLUTION.items()):
+            if "Exif.Image." + key in cleaned_exif:
+                cleaned_exif["Exif.Image." + key] = str(value)
+        for key, value in (("PixelXDimension", width), ("PixelYDimension", height)):
+            if "Exif.Photo." + key in cleaned_exif:
+                cleaned_exif["Exif.Photo." + key] = str(value)
+
+    cleaned_xmp = None
+    if xmp_data:
+        cleaned_xmp = {
+            k: v for k, v in xmp_data.items()
+            if not (k.startswith("Xmp.tiff.") and k[len("Xmp.tiff."):] in _NON_JPEG_TIFF_TAGS)
+        }
+        for key, value in (("Orientation", 1), ("ImageWidth", width), ("ImageLength", height),
+                           *JPEG_RESOLUTION.items()):
+            if "Xmp.tiff." + key in cleaned_xmp:
+                cleaned_xmp["Xmp.tiff." + key] = str(value)
+        for key, value in (("PixelXDimension", width), ("PixelYDimension", height)):
+            if "Xmp.exif." + key in cleaned_xmp:
+                cleaned_xmp["Xmp.exif." + key] = str(value)
+
+    return cleaned_exif or None, cleaned_xmp or None
+
 
 def save_stock_jpeg(image, destination, *, icc_profile=None):
     from PIL import Image

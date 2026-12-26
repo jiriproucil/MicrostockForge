@@ -29,7 +29,8 @@ from version import APP_AUTHOR, APP_VERSION
 from queue import Empty, Queue 
 from microstock_utils import (
     RAW_EXTENSIONS, IMAGE_EXTENSIONS, MAX_JPEG_BYTES, JPEG_RESOLUTION, save_stock_jpeg,
-    interruptible_request, library_image_files, limit_jpeg_bytes, metadata_preview, upright_image,
+    interruptible_request, library_image_files, limit_jpeg_bytes, metadata_preview,
+    sanitize_converted_metadata, upright_image,
     RequestPacer, gemini_answer,
     blend_face_restoration,
     canonical_compute_engine,
@@ -272,10 +273,9 @@ TRANSLATIONS = {
             "• FLUX.1 Schnell Standard: the original BF16 model for high-memory CUDA, MPS or CPU systems. FLUX components can require about "
             "50 GB combined RAM/VRAM before memory optimizations, so it is not recommended on a 16 GB computer. Apache 2.0 permits commercial use.\n"
             "• SDXL Base 1.0: highest general quality; best for detailed 1024 px images. CUDA/MPS/CPU; about 7–8 GB VRAM "
-            "with CPU offload on an 8 GB RTX 4060, 16 GB RAM minimum, roughly 7 GB download. Stability Community License: "
-            "commercial use is free for individuals and organizations below USD 1M annual revenue; larger organizations need an enterprise license.\n"
+            "with CPU offload on an 8 GB RTX 4060, roughly 7 GB download. The model ships under CreativeML Open RAIL++-M.\n"
             "• SDXL Turbo: fastest SDXL previews (1–4 steps), native 512 px; upscale afterwards. CUDA/MPS/CPU; about 5–7 GB "
-            "VRAM, 16 GB RAM, roughly 7 GB download. Same Stability Community License conditions as SDXL Base.\n"
+            "VRAM, 16 GB RAM, roughly 7 GB download. Stability AI lists commercial-use terms at https://stability.ai/license.\n"
             "• Stable Diffusion 1.5: legacy low-memory model; about 3–4 GB VRAM, 8 GB RAM and 5 GB disk. CreativeML Open RAIL-M, "
             "but its model card describes research-oriented use. Treat as a compatibility option and verify the license before commercial publication.\n"
             "• Realistic Vision 5.1: photorealistic people and scenes; about 4–6 GB VRAM, 12–16 GB RAM and 6 GB disk. "
@@ -294,7 +294,7 @@ TRANSLATIONS = {
             "• realesr-general-x4v3: lightweight and fast general 4× model.\n"
             "• RealESRGAN_x4plus_anime_6B: low-memory choice for drawings, anime and flat illustrations, not photographs.\n"
             "All local upscale models are practical on an RTX 4060; choose Tile 128 after an Out of Memory error. GFPGAN adds face "
-            "restoration and extra memory use. The integrated Real-ESRGAN/GFPGAN code is BSD-3-Clause; downloaded weights may have their own notices.\n"
+            "restoration and extra memory use. Real-ESRGAN code uses BSD-3-Clause. GFPGAN code uses Apache 2.0 with third-party exceptions. Check the notices for the weights you use.\n"
             "• Stability Fast/Conservative/Creative Upscale (online): Fast is faithful, Conservative adds controlled detail, Creative can change the image most. "
             "No local VRAM is required; Stability API key, credits and current service terms apply.\n\n"
             "METADATA — OFFLINE (Qwen3-VL, Apache 2.0; commercial use allowed under that license)\n"
@@ -311,14 +311,14 @@ TRANSLATIONS = {
             "WHAT ONLINE/OFFLINE MEANS\n"
             "• Offline: after the first model download, processing stays on this computer. It costs no API credits but needs RAM/VRAM and disk space.\n"
             "• Online: easier on the computer and usually faster, but requires internet, an API key and paid provider credits; the relevant prompt/image is uploaded.\n"
-            "• Auto hardware picks CUDA on NVIDIA, MPS on Apple Silicon, otherwise CPU. MPS does not work on Intel Macs. DirectML/AMD is experimental and not installed automatically.\n\n"
+            "• Auto checks CUDA first, then MPS, then uses CPU. An explicitly selected CUDA or MPS device must be available in PyTorch. DirectML/AMD is experimental and not installed automatically.\n\n"
             "RECOMMENDED COMPLETE-PROCESS PRESETS\n"
             "• RTX 4060 8 GB: Offline FLUX.1 Schnell 4-bit for best prompt following, or Realistic Vision/SDXL Turbo for lower memory and faster loading "
             "→ offline RealESRGAN_x2plus (Tile 256; use 128 if needed) → offline Qwen3-VL 2B Instruct. Close other applications before loading FLUX.\n"
             "• Apple Silicon Mac with 16 GB unified memory: Offline SDXL Turbo or DreamShaper → RealESRGAN_x2plus → Qwen3-VL 2B Instruct. "
             "Use MPS/Auto; avoid Qwen 8B. A 24/32 GB Mac has more room for SDXL Base and Qwen 4B.\n"
             "• CPU-only or older computer: choose online generation, online upscale and online metadata. Offline upscale alone remains possible but slow.\n"
-            "• Maximum privacy: choose Offline for all three stages, disable Online, and after every required model has downloaded enable Offline only in Generation.\n\n"
+            "• Maximum privacy: choose Offline for all three stages. After downloading the model, enable Offline only in the standalone image generator to use its local model cache.\n\n"
             "HOW COMPLETE WORKS\n"
             "Each Create, Upscale and Metadata stage has its own enable checkbox, Online/Offline switch and model. Stages may be mixed freely. "
             "An API key is needed only for an enabled online stage. Complete processes the selected photos. Enabling Create adds a new image to this run.\n\n"
@@ -341,7 +341,7 @@ TRANSLATIONS = {
             "  Open a folder, select photos and save edits in the metadata editor. The folder’s .microstockforge-v3 directory stores drafts.\n\n"
             "• Export\n"
             "  Export selection writes JPEG copies with embedded metadata and CSV files for Adobe Stock and Shutterstock to JPG-v3. "
-            "A title and at least one keyword are required. Source photos are preserved."
+            "A title and at least one keyword are required. Source photos are preserved. Export uses the selection from the moment you click, even when saving changes hides a photo. The result lists each skipped photo and the reason."
         ),
         
         "about_app_name": "Name",
@@ -523,10 +523,9 @@ TRANSLATIONS = {
             "• FLUX.1 Schnell Standard: původní model BF16 pro systémy CUDA, MPS nebo CPU s velkou pamětí. Komponenty FLUX mohou před optimalizací "
             "vyžadovat přibližně 50 GB kombinované RAM/VRAM, proto není doporučen pro počítač se 16 GB. Licence Apache 2.0 dovoluje komerční použití.\n"
             "• SDXL Base 1.0: nejvyšší univerzální kvalita, vhodný pro detailní obrázky 1024 px. CUDA/MPS/CPU; přibližně 7–8 GB VRAM "
-            "s odkládáním do RAM na RTX 4060 8 GB, nejméně 16 GB RAM, stažení asi 7 GB. Licence Stability Community: "
-            "komerčně zdarma pro jednotlivce a organizace s ročním příjmem pod 1 milion USD; větší firmy potřebují podnikovou licenci.\n"
+            "s odkládáním do RAM na RTX 4060 8 GB, stažení asi 7 GB. Model je vydán pod licencí CreativeML Open RAIL++-M.\n"
             "• SDXL Turbo: nejrychlejší náhledy SDXL (1–4 kroky), nativně 512 px; potom obrázek zvětšete. CUDA/MPS/CPU; asi 5–7 GB VRAM, "
-            "16 GB RAM a 7 GB ke stažení. Stejné podmínky Stability Community License jako u SDXL Base.\n"
+            "16 GB RAM a 7 GB ke stažení. Podmínky komerčního použití uvádí Stability AI na https://stability.ai/license.\n"
             "• Stable Diffusion 1.5: starší model pro slabší grafiky; asi 3–4 GB VRAM, 8 GB RAM a 5 GB na disku. CreativeML Open RAIL-M, "
             "ale karta modelu uvádí zaměření na výzkum. Berte jej jako kompatibilní zálohu a před komerčním zveřejněním ověřte licenci.\n"
             "• Realistic Vision 5.1: fotorealističtí lidé a scény; asi 4–6 GB VRAM, 12–16 GB RAM a 6 GB na disku. "
@@ -545,7 +544,7 @@ TRANSLATIONS = {
             "• realesr-general-x4v3: lehký a rychlý univerzální 4× model.\n"
             "• RealESRGAN_x4plus_anime_6B: úsporný model pro kresby, anime a ploché ilustrace, nikoli pro fotografie.\n"
             "Všechny místní modely zvětšení jsou použitelné na RTX 4060; po chybě Nedostatek paměti zvolte Dlaždice 128. GFPGAN obnovuje obličeje "
-            "a spotřebu paměti zvyšuje. Integrovaný kód Real-ESRGAN/GFPGAN má licenci BSD-3-Clause; stažené váhy mohou mít vlastní upozornění.\n"
+            "a spotřebu paměti zvyšuje. Kód Real-ESRGAN má licenci BSD-3-Clause. Kód GFPGAN má licenci Apache 2.0 s výjimkami pro součásti třetích stran. U vah ověřte podmínky konkrétního modelu.\n"
             "• Stability Fast/Conservative/Creative Upscale (online): Fast je věrný, Conservative řízeně doplňuje detail, Creative může obrázek změnit nejvíce. "
             "Místní VRAM není potřeba; platí API klíč, kredit a aktuální podmínky Stability.\n\n"
             "METADATA — OFFLINE (Qwen3-VL, Apache 2.0; komerční použití je touto licencí dovoleno)\n"
@@ -562,14 +561,14 @@ TRANSLATIONS = {
             "CO ZNAMENÁ ONLINE/OFFLINE\n"
             "• Offline: po prvním stažení modelu zůstává zpracování v počítači. Neplatíte API kredity, ale potřebujete RAM/VRAM a místo na disku.\n"
             "• Online: počítač zatěžuje méně a bývá rychlejší, ale vyžaduje internet, API klíč a placený kredit; příslušný prompt/obrázek se odešle poskytovateli.\n"
-            "• Automatický hardware vybere CUDA na NVIDIA, MPS na Apple Silicon, jinak CPU. MPS nefunguje na Intel Macu. DirectML/AMD je experimentální a neinstaluje se automaticky.\n\n"
+            "• Automatika nejprve zkusí CUDA, pak MPS a nakonec použije CPU. Při ruční volbě CUDA nebo MPS musí být vybrané zařízení dostupné v PyTorch. DirectML/AMD je experimentální a neinstaluje se automaticky.\n\n"
             "DOPORUČENÁ NASTAVENÍ KOMPLETNÍHO PROCESU\n"
             "• RTX 4060 8 GB: offline FLUX.1 Schnell 4-bit pro nejlepší dodržení promptu, nebo Realistic Vision/SDXL Turbo pro nižší spotřebu a rychlejší načítání "
             "→ offline RealESRGAN_x2plus (Dlaždice 256, při potížích 128) → offline Qwen3-VL 2B Instruct. Před načtením FLUX zavřete ostatní programy.\n"
             "• Mac s Apple Silicon a 16 GB sdílené paměti: offline SDXL Turbo nebo DreamShaper → RealESRGAN_x2plus → Qwen3-VL 2B Instruct. "
             "Použijte MPS/Automaticky; Qwen 8B nevolte. Mac s 24/32 GB má více prostoru pro SDXL Base a Qwen 4B.\n"
             "• Počítač jen s CPU nebo starší počítač: zvolte online generování, online zvětšení a online metadata. Samotné offline zvětšení je možné, ale pomalé.\n"
-            "• Nejvyšší soukromí: u všech tří kroků zvolte Offline a po prvním stažení všech potřebných modelů zapněte u Generování volbu Pouze offline.\n\n"
+            "• Nejvyšší soukromí: u všech tří kroků zvolte Offline. V samostatném generátoru můžete po stažení modelu zapnout volbu Pouze offline.\n\n"
             "JAK FUNGUJE KOMPLETNÍ PROCES\n"
             "Každý krok Tvorba, Zvětšení a Metadata má vlastní zaškrtávátko, volbu Online/Offline a model. Kroky lze libovolně kombinovat. "
             "API klíč je potřeba jen pro zapnutý online krok. Kompletní proces zpracuje vybrané fotografie. Zapnutím Tvorby přidáte do zpracování i nový obrázek.\n\n"
@@ -592,7 +591,7 @@ TRANSLATIONS = {
             "  Otevřete složku, vyberte fotografie a uložte úpravy v editoru metadat. Koncepty se ukládají do .microstockforge-v3 ve zdrojové složce.\n\n"
             "• Export\n"
             "  Exportovat výběr uloží do JPG-v3 kopie JPEG s vloženými metadaty a soubory CSV pro Adobe Stock a Shutterstock. "
-            "K exportu je potřeba název a alespoň jedno klíčové slovo. Zdrojové fotografie zůstávají zachované."
+            "K exportu je potřeba název a alespoň jedno klíčové slovo. Zdrojové fotografie zůstávají zachované. Export vychází z výběru při kliknutí, i když se fotka po uložení skryje z filtru. U každé vynechané fotky uvidíte důvod."
         ),
         
         "about_app_name": "Název",
@@ -822,6 +821,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.trends_stop = threading.Event()
         self.trends_message = "trends_empty_hint"
         self.generating_images = False
+        self.active_generation_mode = "Offline"
         self.generation_stop = threading.Event()
         self.image_generator = None
         self.offline_metadata_generator = None
@@ -1320,30 +1320,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         )
         self.card_models.pack(fill="x", pady=(0, 15))
 
-        models_text = (
-            "• RealESRGAN_x4plus (General):\n"
-            "  Suitable for standard and real-world photographs. Provides high sharpness and detail. However, it may "
-            "sometimes generate subtle patterns or artifacts on flat, uniform areas (e.g. sky).\n\n"
-            "• RealESRGAN_x2plus (Native 2x):\n"
-            "  Specifically trained for 2x upscaling. If you do not require 4x upscaling, this model is the ideal choice. "
-            "It is significantly faster, consumes far less GPU memory (VRAM), and the resulting image does not suffer "
-            "from artifacts caused by downsampling from 4x.\n\n"
-            "• RealESRNet_x4plus (Smooth / Artifact-free):\n"
-            "  An alternative model to x4plus. Unlike the GAN version, it does not generate artificial textures and "
-            "prevents typical 'painted' patterns. Good for portraits, smooth surfaces, or product shots.\n\n"
-            "• realesr-general-wdn-x4v3 (Denoise & Clean):\n"
-            "  General model supplemented with a noise reduction module (Wide Denoise). Removes JPEG compression "
-            "artifacts and grain. This is the best choice for cleaning up photos before submitting to stock agencies.\n\n"
-            "• realesr-general-x4v3 (Fast General):\n"
-            "  Very fast and lightweight general model. Offers a good balance of speed and quality for standard, "
-            "less demanding images.\n\n"
-            "• RealESRGAN_x4plus_anime_6B (Illustrations):\n"
-            "  Optimized exclusively for drawings, anime, vector graphics, logos, and flat illustrations."
-        )
-
         self.lbl_models_desc = ctk.CTkLabel(
             self.card_models.content,
-            text=models_text,
+            text=self.t("about_models_desc"),
             font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=("gray20", "gray85"),
             justify="left",
@@ -1359,30 +1338,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         )
         self.card_settings.pack(fill="x", pady=(0, 15))
 
-        settings_text = (
-            "• Compute Engine (Hardware unit):\n"
-            "  - CUDA (Nvidia GPU): Fastest choice for computers with dedicated Nvidia graphics cards.\n"
-            "  - CPU: Calculations run on the processor. This option is very slow.\n"
-            "  - MPS (Apple): Hardware acceleration for Apple Mac computers (M1/M2/M3).\n"
-            "  - NPU / AMD (DirectML): Support for AMD graphics cards and dedicated NPU units (requires torch-directml).\n"
-            "  - Auto: Automatically selects the fastest available computing unit on your system.\n\n"
-            "• Face Fix Strength (Face restoration intensity):\n"
-            "  Uses GFPGAN v1.4 model to detect and restore blurry or low-quality faces in the image. "
-            "The value determines the blend ratio of the restored face with the original image. The default value of 0.97 "
-            "ensures natural-looking retouching while preserving the original identity of the face.\n\n"
-            "• Tile Size (VRAM partitioning):\n"
-            "  Splits the processed image into smaller pieces (tiles), which saves graphics card memory (VRAM). "
-            "If the program crashes with an Out of Memory error during upscaling, lower the tile size to "
-            "Small memory (Tile 128).\n\n"
-            "• AI Tagging & Metadata:\n"
-            "  The program analyzes the resulting images using advanced visual AI models (Google Gemini or OpenAI). "
-            "It then automatically generates and writes keywords, titles, and descriptions directly into the file "
-            "(supporting EXIF, IPTC, and XMP standard fields)."
-        )
-
         self.lbl_settings_desc = ctk.CTkLabel(
             self.card_settings.content,
-            text=settings_text,
+            text=self.t("about_settings_desc"),
             font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=("gray20", "gray85"),
             justify="left",
@@ -1689,6 +1647,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.active_generation_mode = options["mode"]
         self.generating_images = True
         self.generation_stop.clear()
+        self.workspace.controls()
         self.image_generate_button.configure(command=self.stop_image_generation, text=self.t("btn_stop"))
         self.image_generation_progress.set(0)
         self.image_generation_status.configure(text=self.t("btn_generating_images"))
@@ -1761,7 +1720,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         finally:
             def finish():
                 self.generating_images = False
-                self.workspace.controls()
+                self.workspace.selection_changed()
                 self.image_generate_button.configure(state="normal", command=self.start_image_generation,
                                                      text=self.t("btn_generate_images"))
                 if error:
@@ -2234,21 +2193,14 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 target_device = "cpu"
         elif selected_engine == "CUDA (Nvidia GPU)":
             if not torch.cuda.is_available():
-                raise RuntimeError("CUDA is unavailable. Select Auto or CPU. / CUDA není dostupná. Zvolte Auto nebo CPU.")
+                raise DeviceUnavailableError("CUDA is unavailable. Select Auto or CPU. / CUDA není dostupná. Zvolte Auto nebo CPU.")
             target_device = "cuda"
             use_half = True
         elif selected_engine == "MPS (Apple)":
-            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                target_device = "mps"
-                use_half = False
-            else:
-                self.log("[!] MPS (Apple Silicon) is not available on this system. Falling back to Auto...")
-                if torch.cuda.is_available():
-                    target_device = "cuda"
-                    use_half = True
-                else:
-                    target_device = "cpu"
-                    use_half = False
+            if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+                raise DeviceUnavailableError("MPS is unavailable. Select Auto or CPU. / MPS není dostupné. Zvolte Auto nebo CPU.")
+            target_device = "mps"
+            use_half = False
         elif selected_engine == "CPU":
             target_device = "cpu"
             use_half = False
@@ -2898,18 +2850,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
                     profile = img_final.info.get("icc_profile") or img_rgb.info.get("icc_profile")
                     save_stock_jpeg(img_final, temp_jpg_path, icc_profile=profile)
-                    width, height = img_final.size
-                    for tags, prefix in ((exif_data, "Exif.Image."), (xmp_data, "Xmp.tiff.")):
-                        if tags:
-                            for key, value in (("Orientation", 1), ("ImageWidth", width), ("ImageLength", height),
-                                               *JPEG_RESOLUTION.items()):
-                                if prefix + key in tags:
-                                    tags[prefix + key] = str(value)
-                    for tags, prefix in ((exif_data, "Exif.Photo."), (xmp_data, "Xmp.exif.")):
-                        if tags:
-                            for key, value in (("PixelXDimension", width), ("PixelYDimension", height)):
-                                if prefix + key in tags:
-                                    tags[prefix + key] = str(value)
+                    exif_data, xmp_data = sanitize_converted_metadata(exif_data, xmp_data, img_final.size)
 
             if not copy_jpeg:
                 try:

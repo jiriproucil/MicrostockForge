@@ -53,8 +53,10 @@ def _link_issues(job, links):
         aliases = by_target.get(source, [])
         issues.append((aliases[0] if aliases else None, source, record))
         archived_targets.add(source)
-    imported = {(Path(row["link_origin"]), tuple(row["link_signature"])) for row in job.data["items"]
-                if row.get("link_origin") and "link_signature" in row}
+    dismissed = {(Path(orig), tuple(sig)) for orig, sig in job.data.get("dismissed_links", [])
+                 if isinstance(orig, str) and isinstance(sig, list)}
+    imported = ({(Path(row["link_origin"]), tuple(row["link_signature"])) for row in job.data["items"]
+                 if row.get("link_origin") and "link_signature" in row} | dismissed)
     for target, aliases in by_target.items():
         if target in archived_targets:
             continue
@@ -64,40 +66,73 @@ def _link_issues(job, links):
     return issues
 
 
-def import_link_copy(job, issue, replacement=None):
-    """Import an explicitly chosen photo. Only reviewed text follows the archived row."""
+def discard_link_issue(job, issue):
+    """Remove an archived external entry or suppress an unimported external link."""
     alias, origin, record = issue
-    folder = Path(job.data["folder"])
+    with job.lock:
+        if issue not in job.link_issues:
+            raise ValueError("Obnovte knihovnu. / Refresh the library.")
+        updated = BatchQueue(job.path, job.snapshot())
+        if record:
+            updated.data["unavailable_link_items"].remove(record)
+        if alias is not None:
+            entry = [str(origin), _link_signature(origin)]
+            dismissed = updated.data.setdefault("dismissed_links", [])
+            if entry not in dismissed:
+                dismissed.append(entry)
+        updated.save()
+        job.data = updated.data
+        job.link_issues.remove(issue)
+
+
+def import_link_copy(job, issue, replacement=None):
+    """Import an explicitly chosen photo. Saved metadata or drafts become exportable local edits."""
+    alias, origin, record = issue
+    folder = Path(job.data["folder"]).resolve()
     with job.lock:
         if issue not in job.link_issues:
             raise ValueError("Obnovte knihovnu. / Refresh the library.")
         if replacement is None and alias is not None and alias.resolve() != origin:
             raise ValueError("Odkaz se změnil. / The link changed. Refresh the library.")
-        source = Path(replacement or origin).resolve(strict=True)
+        candidate = Path(replacement) if replacement is not None else Path(origin)
+        source = candidate.resolve(strict=True)
         if not source.is_file() or source.suffix.lower() not in IMAGE_EXTENSIONS:
             raise ValueError("Vyberte soubor s obrázkem. / Choose an image file.")
         signature = fingerprint(source)
         if replacement is None and record and record["fingerprint"] != signature:
             raise ValueError("Původní obrázek se změnil. Vyberte náhradní soubor. / The original changed. Choose a replacement.")
         updated = BatchQueue(job.path, job.snapshot())
-        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as stream:
-            staged = Path(stream.name)
+        existing_local = (
+            next((i for i in updated.data["items"] if Path(i["source"]).resolve() == source
+                  and not i.get("metadata") and not i.get("draft") and not i.get("link_origin")), None)
+            if replacement is not None and not candidate.is_symlink() and source.parent == folder
+            else None
+        )
+        staged = None
         target = None
+        created_copy = False
         try:
-            shutil.copy2(source, staged)
-            if fingerprint(source) != signature:
-                raise OSError("Obrázek se během kopírování změnil. / Image changed while copying.")
-            index = 1
-            while True:
-                name = source.name if index == 1 else f"{source.stem} ({index}){source.suffix}"
-                try:
-                    publish_new_file(staged, folder / name)
-                    target = folder / name
-                    break
-                except FileExistsError:
-                    index += 1
-            updated.add_files([target])
-            row = updated.data["items"][-1]
+            if existing_local is not None and existing_local["fingerprint"] == signature:
+                target = source
+                row = existing_local
+            else:
+                with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as stream:
+                    staged = Path(stream.name)
+                shutil.copy2(source, staged)
+                if fingerprint(source) != signature:
+                    raise OSError("Obrázek se během kopírování změnil. / Image changed while copying.")
+                index = 1
+                while True:
+                    name = source.name if index == 1 else f"{source.stem} ({index}){source.suffix}"
+                    try:
+                        publish_new_file(staged, folder / name)
+                        target = folder / name
+                        created_copy = True
+                        break
+                    except FileExistsError:
+                        index += 1
+                updated.add_files([target])
+                row = updated.data["items"][-1]
             row.update(link_origin=str(origin), link_signature=_link_signature(origin))
             if record:
                 updated.data["unavailable_link_items"].remove(record)
@@ -105,14 +140,15 @@ def import_link_copy(job, issue, replacement=None):
                     draft = record.get("draft")
                     row.update(draft=draft, metadata=None if draft else record["metadata"],
                                done=not draft, status="draft" if draft else "review", inspected=2,
-                               manual=bool(record.get("manual")), metadata_revision=updated._next_metadata_revision(row))
+                               manual=True, metadata_revision=updated._next_metadata_revision(row))
             updated.save()
         except Exception:
-            if target is not None:
+            if created_copy and target is not None:
                 target.unlink(missing_ok=True)
             raise
         finally:
-            staged.unlink(missing_ok=True)
+            if staged is not None:
+                staged.unlink(missing_ok=True)
         job.data = updated.data
         job.link_issues.remove(issue)
         return target

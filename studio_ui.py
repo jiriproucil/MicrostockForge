@@ -10,8 +10,9 @@ from PIL import Image
 from filelock import FileLock, Timeout
 
 from ai_backends import OFFLINE_IMAGE_MODELS, OFFLINE_METADATA_MODELS, ONLINE_UPSCALE_MODELS
+from batch_queue import export_skip_reason
 from gallery_ui import ThumbnailGallery
-from studio_library import edit_fields, import_link_copy, open_library
+from studio_library import discard_link_issue, edit_fields, import_link_copy, open_library
 from version import APP_VERSION
 
 
@@ -205,7 +206,7 @@ class StudioWorkspace(ctk.CTkFrame):
         self.links_btn.grid(row=0, column=5, padx=(5, 0))
         self.links_btn.grid_remove()
         self.progress = ctk.CTkProgressBar(bottom, height=3, progress_color=ACCENT)
-        self.progress.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(5, 0))
+        self.progress.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(5, 0))
         self.progress.grid_remove()
         self.log_window = None
 
@@ -250,8 +251,8 @@ class StudioWorkspace(ctk.CTkFrame):
         if self.app.selected_folder.get():
             self.open_folder(self.app.selected_folder.get())
 
-    def open_folder(self, folder, link_import=None):
-        if self.busy or not self.settle_edits():
+    def open_folder(self, folder, link_import=None, link_discard=None):
+        if self.busy or not self.settle_edits(refresh=False):
             return
         from microstock_utils import IMAGE_EXTENSIONS
         self.loading = True
@@ -269,6 +270,9 @@ class StudioWorkspace(ctk.CTkFrame):
                 job = open_library(folder, IMAGE_EXTENSIONS)
                 if link_import is not None:
                     import_link_copy(job, *link_import)
+                    job = open_library(folder, IMAGE_EXTENSIONS)
+                elif link_discard is not None:
+                    discard_link_issue(job, link_discard)
                     job = open_library(folder, IMAGE_EXTENSIONS)
             except Exception as exc:
                 if not same and lock.is_locked:
@@ -333,10 +337,26 @@ class StudioWorkspace(ctk.CTkFrame):
             dialog.destroy()
             self.open_folder(self.app.selected_folder.get(), (issue, replacement))
 
+        def discard():
+            issue = selected()
+            alias, origin, record = issue
+            if record and (record.get("draft") or record.get("metadata")):
+                name = (alias or origin).name
+                if not messagebox.askyesno(
+                    self.tr("Odebrat uložená metadata?", "Remove saved metadata?"),
+                    self.tr(f"Trvale smazat uložený koncept nebo metadata fotografie „{name}“ z knihovny?",
+                            f"Permanently delete the saved draft or metadata for “{name}” from the library?"),
+                    parent=dialog, icon=messagebox.WARNING, default=messagebox.NO,
+                ):
+                    return
+            dialog.destroy()
+            self.open_folder(self.app.selected_folder.get(), link_discard=issue)
+
         copy_btn = button(actions, self.tr("Importovat kopii", "Import copy"), recover, True)
         copy_btn.pack(side="left")
         button(actions, self.tr("Vybrat náhradní fotku…", "Choose replacement photo…"),
                lambda: recover(True)).pack(side="left", padx=8)
+        button(actions, self.tr("Odebrat ze seznamu", "Dismiss"), discard).pack(side="left")
 
         def describe(_event=None):
             if not choices.curselection():
@@ -360,7 +380,7 @@ class StudioWorkspace(ctk.CTkFrame):
         messagebox.showerror("MicrostockForge v3", str(message), parent=self.app)
 
     def filter_changed(self, value):
-        if not self.settle_edits():
+        if not self.settle_edits(refresh=False):
             self.filter.set(self.filter_values[self.filter_id])
             return
         self.filter_id = self.filter_values.index(value)
@@ -373,10 +393,9 @@ class StudioWorkspace(ctk.CTkFrame):
         visible = []
         for ident, item in self.rows.items():
             data = item.get("draft") or item.get("metadata") or {}
-            ready = bool(item.get("metadata"))
-            if self.filter_id == 1 and ready:
+            if self.filter_id == 1 and item.get("metadata"):
                 continue
-            if self.filter_id == 2 and (not ready or item["status"] == "exported"):
+            if self.filter_id == 2 and (export_skip_reason(item) or item["status"] == "exported"):
                 continue
             if self.filter_id == 3 and item["status"] != "exported":
                 continue
@@ -387,7 +406,7 @@ class StudioWorkspace(ctk.CTkFrame):
             visible.append(ident)
         keep = set(visible)
         if self.dirty and not keep.issuperset(self.edit_ids):
-            if not self.settle_edits():
+            if not self.settle_edits(refresh=False):
                 # A write trace on this variable does not recurse during its own callback.
                 self.search.set(self.applied_search)
                 return
@@ -474,14 +493,16 @@ class StudioWorkspace(ctk.CTkFrame):
                 self.tree.anchor_id, self.tree.focused_id = self.selection_position
                 self.tree.selection_set(self.edit_ids)
                 return
-            self.edit_ids = ids
-            common = []
-            for key in ("title", "description", "keywords"):
-                vals = [(self.rows[i].get("draft") or self.rows[i].get("metadata") or {}).get(key) for i in ids]
-                value = vals[0] if vals and all(v == vals[0] for v in vals) else None
-                common.append(", ".join(value) if isinstance(value, list) else value or "")
-            self.clear_fields(common)
-            self.show_preview()
+            ids = self.tree.selection()
+            if ids != self.edit_ids or force:
+                self.edit_ids = ids
+                common = []
+                for key in ("title", "description", "keywords"):
+                    vals = [(self.rows[i].get("draft") or self.rows[i].get("metadata") or {}).get(key) for i in ids]
+                    value = vals[0] if vals and all(v == vals[0] for v in vals) else None
+                    common.append(", ".join(value) if isinstance(value, list) else value or "")
+                self.clear_fields(common)
+                self.show_preview()
         if ids and self.tree.anchor_id not in self.tree.rows:
             self.tree.anchor_id = ids[0]
         if ids and self.tree.focused_id not in self.tree.rows:
@@ -520,7 +541,7 @@ class StudioWorkspace(ctk.CTkFrame):
         except Exception as exc:
             self.error(exc)
 
-    def settle_edits(self):
+    def settle_edits(self, *, refresh=True):
         if not self.dirty:
             return True
         answer = messagebox.askyesnocancel("MicrostockForge v3", self.tr("Uložit změny metadat?",
@@ -528,7 +549,7 @@ class StudioWorkspace(ctk.CTkFrame):
         if answer is None:
             return False
         if answer:
-            return self.save_edits(refresh=False)
+            return self.save_edits(refresh=refresh)
         self.clear_fields(self.baseline)
         return True
 
@@ -560,6 +581,7 @@ class StudioWorkspace(ctk.CTkFrame):
     def controls(self):
         busy, selected = self.busy, bool(self.tree.selection())
         state = lambda enabled: "normal" if enabled else "disabled"
+        self.tree.set_enabled(not busy)
         self.tools_btn.configure(state=state(not busy and self.app.batch_queue is not None))
         self.export_btn.configure(state=state(not busy and selected))
         self.reload_btn.configure(state=state(not busy and self.app.batch_queue is not None))
@@ -708,15 +730,9 @@ class StudioWorkspace(ctk.CTkFrame):
             self.notice.configure(text=(self.app.activity_lines[-1] if self.app.activity_lines else "")[:180])
 
     def export(self):
-        if self.busy or not self.settle_edits():
-            return
+        # Saving can filter rows out of the gallery after the user clicks Export.
         job, ids = self.app.batch_queue, self.tree.selection()
-        if not ids or job is None:
-            return
-        missing = [i for i in ids if not self.rows[i].get("metadata")]
-        if missing:
-            self.error(self.tr(f"Chybí název nebo klíčová slova u {len(missing)} vybraných souborů.",
-                               f"{len(missing)} selected files need a title or keywords."))
+        if self.busy or not ids or job is None or not self.settle_edits():
             return
         from microstock_utils import MAX_JPEG_BYTES
         limit_size = self.app.limit_file_size.get()
@@ -724,23 +740,25 @@ class StudioWorkspace(ctk.CTkFrame):
         self.controls()
         self.notice.configure(text=self.tr("Exportuji JPG a CSV…", "Exporting JPG and CSV…"))
         def worker():
+            failed = False
             try:
                 paths = job.export(ids, lambda source, target: self.app.gui_process_image_ai(
                     source, False, None, None, limit_file_size=limit_size, output_path=target),
                     max_jpeg_bytes=MAX_JPEG_BYTES if limit_size else None)
-                count = len(ids) - len(job.export_errors)
-                detail = "\n".join(str(p) for p in paths)
-                if job.export_errors:
-                    detail += "\n" + "\n".join(f"{n}: {e}" for n, e in job.export_errors)
+                messages = [str(p) for p in paths]
             except Exception as exc:
-                count, detail = 0, str(exc)
+                failed = True
+                messages = [str(exc)]
+            count = job.exported_count
+            messages.extend(f"{name}: {reason}" for name, reason in job.export_errors)
+            detail = "\n".join(messages)
             def done():
                 self.app.review_exporting = False
                 self.render()
                 self.app.log(detail)
                 self.notice.configure(text=self.tr(f"Exportováno {count}/{len(ids)} do JPG-v3",
                                                    f"Exported {count}/{len(ids)} to JPG-v3"))
-                if count != len(ids):
+                if failed or count != len(ids):
                     self.error(detail)
             self.app.run_on_ui(done)
         threading.Thread(target=worker, daemon=True).start()
@@ -783,7 +801,7 @@ class StudioWorkspace(ctk.CTkFrame):
             messagebox.showinfo("MicrostockForge v3", self.tr("Před zavřením dokončete nebo zastavte zpracování.",
                                 "Finish or stop processing before closing."), parent=self.app)
             return
-        if self.settle_edits():
+        if self.settle_edits(refresh=False):
             self.app.trends_stop.set()
             if self.lock is not None:
                 self.lock.release()

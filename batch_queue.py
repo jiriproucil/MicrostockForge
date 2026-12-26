@@ -22,6 +22,15 @@ def fingerprint(path):
     return [stat.st_size, stat.st_mtime_ns]
 
 
+def export_skip_reason(item):
+    """Explain why a library row cannot be exported yet."""
+    if not item.get("metadata"):
+        return item.get("error") or "A title and keywords are required. / Chybí název nebo klíčová slova."
+    if not (item["done"] or item.get("shared_metadata")):
+        return item.get("error") or "Processing is incomplete. / Zpracování není dokončeno."
+    return None
+
+
 def clean_metadata(title, description, keywords):
     title, description = str(title).strip(), str(description).strip()
     if not title or len(title) > 70:
@@ -45,6 +54,7 @@ class BatchQueue:
     def __init__(self, path, data):
         self.path, self.data = Path(path), data
         self.export_errors = []  # (image name, error) for rows skipped by the last export
+        self.exported_count = 0  # rows published in both agency CSVs by the last export
         self.lock = threading.RLock()
 
     @classmethod
@@ -439,23 +449,33 @@ class BatchQueue:
     def export(self, selected=None, prepare=None, *, max_jpeg_bytes=None):
         """Write reviewed metadata to every finished JPG and publish CSV for the rows that succeeded.
 
-        A row whose JPG cannot be written keeps its ``review`` status and error and is
-        listed in ``export_errors``; it does not block the other rows. Raises only when
-        no row could be exported.
+        An explicit selection reports each skipped photo in ``export_errors``. With
+        no selection, export all ready rows. ``exported_count`` counts the records
+        published in both agency CSVs.
         """
         with self.lock:
             self.export_errors = []
-            items = [i for i in self.data["items"] if (i["done"] or i.get("shared_metadata")) and i.get("metadata")
-                     and (selected is None or i["id"] in selected)]
-            if not items:
-                raise ValueError("No metadata to export. / Nejsou metadata k exportu.")
+            self.exported_count = 0
+            requested = None if selected is None else set(selected)
             records, exported, first_error = [], [], None
-            for item in items:
+            for item in self.data["items"]:
+                if requested is not None:
+                    if item["id"] not in requested:
+                        continue
+                    requested.remove(item["id"])
+                reason = export_skip_reason(item)
+                if reason:
+                    if requested is not None:
+                        self.export_errors.append((Path(item["source"]).name, reason))
+                    continue
                 try:
                     if not item.get("output") and (item.get("manual") or item.get("shared_metadata")):
                         if fingerprint(item["source"]) != item["fingerprint"]:
                             raise ValueError("Source changed / Zdroj se změnil")
                         self.prepare_manual_output(item, prepare)
+                    if not item.get("output"):
+                        raise FileNotFoundError(
+                            "Prepared JPG is missing; resume the batch. / Připravený JPG chybí; obnovte dávku.")
                     target = Path(item["output"])
                     if target.resolve().parent != Path(self.data["folder"]).resolve() / "JPG-v3":
                         raise ValueError("Invalid output path")
@@ -479,10 +499,15 @@ class BatchQueue:
                         item["status"] = "review"
                     self.export_errors.append((Path(item["source"]).name, str(exc)))
                     first_error = first_error or exc
+            for missing_id in sorted(requested or ()):
+                self.export_errors.append((missing_id, "Photo no longer in the library. / Fotografie už není v knihovně."))
             if not records:
-                self.save()
-                raise first_error
+                if first_error is not None:
+                    self.save()
+                    raise first_error
+                raise ValueError("No photos ready to export. / Žádné fotografie nejsou připravené k exportu.")
             paths = write_stock_csv_files(records, Path(self.data["folder"]) / "JPG-v3", time.strftime("%Y%m%d-%H%M%S"))
+            self.exported_count = len(records)
             for item in exported:
                 if item["done"]:
                     item.update(status="exported", error="")

@@ -1,5 +1,6 @@
 """Exercise the real v3 Windows UI with disposable photos and isolated settings."""
 import argparse
+import csv
 import json
 import sys
 import tempfile
@@ -111,6 +112,7 @@ def check_ai_controls(window, folder):
             assert window.image_generation_status.cget("text") == window.t("generation_finishing_online")
             window.select_page("workspace")
             assert window.current_page == "workspace" and window.workspace.busy
+            assert not window.workspace.tree.enabled
             window.select_page("generate_images")
             release.set()
             wait(window, lambda: not window.generating_images)
@@ -141,9 +143,14 @@ def check_link_recovery(window, folder):
     library = folder.parent / "Link recovery"
     library.mkdir()
     source = folder / "Americano.jpg"
+    obsolete = folder.parent / "deleted.jpg"
     job = open_library(library, {".jpg"})
-    job.data["unavailable_link_items"] = [{"source": str(source), "fingerprint": fingerprint(source),
-        "manual": True, "draft": {"title": "Recovered draft", "description": "", "keywords": []}}]
+    job.data["unavailable_link_items"] = [
+        {"source": str(source), "fingerprint": fingerprint(source),
+         "manual": False, "metadata": {"title": "Recovered AI title", "description": "", "keywords": ["coffee"]}},
+        {"source": str(obsolete), "fingerprint": [1, 1], "manual": True,
+         "draft": {"title": "Obsolete", "description": "", "keywords": []}},
+    ]
     job.save()
     workspace = window.workspace
     workspace.open_folder(library)
@@ -152,14 +159,90 @@ def check_link_recovery(window, folder):
     workspace.links_btn.invoke()
     window.update()
     dialog = window.grab_current()
-    controls = (widget for frame in dialog.winfo_children() for widget in frame.winfo_children())
+    controls = [widget for frame in dialog.winfo_children() for widget in frame.winfo_children()]
     import_copy = next(w for w in controls if isinstance(w, app.ctk.CTkButton)
                        and w.cget("text") == workspace.tr("Importovat kopii", "Import copy"))
     import_copy.invoke()
     wait(window, lambda: not workspace.loading and bool(workspace.edit_ids))
-    assert workspace.fields[0].get() == "Recovered draft"
-    assert not workspace.links_btn.winfo_ismapped()
+    assert workspace.fields[0].get() == "Recovered AI title"
     assert (library / source.name).read_bytes() == source.read_bytes()
+    assert workspace.links_btn.winfo_ismapped()
+    workspace.links_btn.invoke()
+    window.update()
+    dialog = window.grab_current()
+    controls = [widget for frame in dialog.winfo_children() for widget in frame.winfo_children()]
+    dismiss_btn = next(w for w in controls if isinstance(w, app.ctk.CTkButton)
+                       and w.cget("text") == workspace.tr("Odebrat ze seznamu", "Dismiss"))
+    with patch.object(messagebox, "askyesno", return_value=False) as confirm:
+        dismiss_btn.invoke()
+    assert obsolete.name in confirm.call_args.args[1]
+    assert confirm.call_args.kwargs["default"] == messagebox.NO
+    assert window.grab_current() == dialog
+    saved = json.loads(window.batch_queue.path.read_text(encoding="utf-8"))
+    assert saved["unavailable_link_items"][0]["draft"]["title"] == "Obsolete"
+    with patch.object(messagebox, "askyesno", return_value=True) as confirm:
+        dismiss_btn.invoke()
+    confirm.assert_called_once()
+    wait(window, lambda: not workspace.loading)
+    assert not workspace.links_btn.winfo_ismapped()
+    workspace.export_btn.invoke()
+    wait(window, lambda: not window.review_exporting)
+    assert len(list((library / "JPG-v3").glob("*.csv"))) == 2
+
+
+def check_filtered_and_partial_export(window, folder):
+    library = folder.parent / "Export selection"
+    library.mkdir()
+    for name in ("blocked.jpg", "ready.jpg"):
+        Image.new("RGB", (32, 24)).save(library / name)
+    write_embedded_metadata(library / "blocked.jpg", xmp_data={"Xmp.dc.title": "Apple", "Xmp.dc.subject": ["apple"]})
+    workspace = window.workspace
+    workspace.open_folder(library)
+    wait(window, lambda: not workspace.loading and bool(workspace.edit_ids))
+    blocked, ready = workspace.tree.get_children()
+    workspace.filter.set(workspace.filter_values[1])
+    workspace.filter_changed(workspace.filter.get())
+    workspace.tree.selection_set((ready,))
+    window.update()
+    workspace.fields[0].insert(0, "Pear")
+    workspace.fields[2].insert("1.0", "pear, fruit")
+    output = library / "JPG-v3"
+    with patch.object(messagebox, "askyesnocancel", return_value=None):
+        workspace.export_btn.invoke()
+    assert workspace.dirty and not output.exists()
+    with patch.object(messagebox, "askyesnocancel", return_value=True):
+        workspace.export_btn.invoke()
+    wait(window, lambda: not window.review_exporting)
+    assert not workspace.tree.get_children()
+    assert workspace.notice.cget("text") == workspace.tr("Exportováno 1/1 do JPG-v3", "Exported 1/1 to JPG-v3")
+    assert read_embedded_metadata(output / "ready.jpg")[1]["Iptc.Application2.ObjectName"] == "Pear"
+    first_csv = set(output.glob("*.csv"))
+    assert len(first_csv) == 2
+
+    workspace.filter.set(workspace.filter_values[0])
+    workspace.filter_changed(workspace.filter.get())
+    workspace.tree.selection_set((blocked,))
+    window.update()
+    window.complete_upscale_mode.set("Offline")
+    workspace.set_action("1")
+    with patch.object(window, "_load_upscale_engines", side_effect=app.DeviceUnavailableError("MPS unavailable")):
+        workspace.run_btn.invoke()
+        wait(window, lambda: not window.processing)
+    assert workspace.rows[blocked]["status"] == "failed" and workspace.rows[blocked]["metadata"]
+    workspace.select_all()
+    window.update()
+    with patch.object(messagebox, "showerror") as report:
+        workspace.export_btn.invoke()
+        wait(window, lambda: not window.review_exporting)
+    report.assert_called_once()
+    assert "blocked.jpg: MPS unavailable" in report.call_args.args[1]
+    assert workspace.notice.cget("text") == workspace.tr("Exportováno 1/2 do JPG-v3", "Exported 1/2 to JPG-v3")
+    assert [p.name for p in output.glob("*.jpg")] == ["ready.jpg"]
+    second_csv = set(output.glob("*.csv")) - first_csv
+    assert len(second_csv) == 2
+    for path in first_csv | second_csv:
+        with path.open(encoding="utf-8", newline="") as stream:
+            assert [row[0] for row in list(csv.reader(stream))[1:]] == ["ready.jpg"]
 
 
 def main():
@@ -226,6 +309,15 @@ def main():
                     assert w.dirty and cancel.call_count == 2
                     window.language.set("English" if english else "Čeština")
                 w.clear_fields(w.baseline)
+                w.tree._choose(ids[7], 0)
+                window.update()
+                w.fields[0].insert(0, "Saved on switch")
+                w.fields[2].insert("1.0", "workshop, tools")
+                with patch.object(messagebox, "askyesnocancel", return_value=True):
+                    w.tree._choose(ids[0], 0)
+                    window.update()
+                assert w.tree.rows[ids[7]]["values"][1] == ("Ready to export" if english else "K exportu")
+                assert w.edit_ids == (ids[0],)
                 w.tree.selection_set(ids[:2])
                 window.update()
                 w.fields[1].insert("1.0", "Shared description")
@@ -322,7 +414,9 @@ def main():
                 window.update()
                 assert w.export_btn.cget("text") == "Export selection"
                 check_ai_controls(window, folder)
+                window.language.set("English" if english else "Čeština")
                 check_link_recovery(window, folder)
+                check_filtered_and_partial_export(window, folder)
                 assert not errors, errors
             print("PASS: folder, editor, partial batch changes, drafts, filter, export, selection-scoped AI, navigation, language"
                   + (", real CUDA upscale + metadata" if args.gpu else ""), file=sys.__stdout__)
@@ -331,6 +425,7 @@ def main():
                 w.lock.release()
             sys.stdout = sys.__stdout__
             window.destroy()
+            w.tree.workers.shutdown(wait=True, cancel_futures=True)
 
 
 if __name__ == "__main__":

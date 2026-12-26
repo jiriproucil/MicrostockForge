@@ -16,6 +16,7 @@ class ThumbnailGallery(tk.Canvas):
         super().__init__(master, background=self.background, highlightthickness=0,
                          takefocus=True, **kwargs)
         self.rows = {}
+        self.enabled = True
         self.selected = set()
         self.anchor_id = None
         self.focused_id = None
@@ -92,7 +93,12 @@ class ThumbnailGallery(tk.Canvas):
             self.event_generate("<<TreeviewSelect>>", when="tail")
             self._schedule_draw()
 
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+
     def _all(self, event=None):
+        if not self.enabled:
+            return "break"
         self.selection_set(self.get_children())
         return "break"
 
@@ -111,6 +117,8 @@ class ThumbnailGallery(tk.Canvas):
             self.anchor_id = ident
 
     def _click(self, event):
+        if not self.enabled:
+            return
         self.focus_set()
         column = int(self.canvasx(event.x) // self.cell_width)
         row = int(self.canvasy(event.y) // self.cell_height)
@@ -120,6 +128,8 @@ class ThumbnailGallery(tk.Canvas):
             self._choose(ids[index], event.state)
 
     def _arrow(self, event):
+        if not self.enabled:
+            return "break"
         ids = self.get_children()
         if not ids:
             return "break"

@@ -6,6 +6,8 @@
   "openai_api_key": "",
   "stability_api_key": "",
   "model_name": "gemini-3.5-flash-lite",
+  "trend_profiles": {},
+  "trend_custom_model": "",
   "custom_model_name": "",
   "selected_folder": "",
   "compute_engine": "Auto",
