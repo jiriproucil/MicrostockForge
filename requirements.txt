@@ -9,3 +9,8 @@ gfpgan
 requests
 rawpy
 pillow-heif
+diffusers>=0.35
+transformers>=4.48
+accelerate>=1.2
+safetensors>=0.5
+huggingface-hub>=0.27

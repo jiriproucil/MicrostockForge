@@ -1,5 +1,6 @@
 import os 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 # --- macOS Compatibility Hotfixes ---
 import collections
@@ -39,6 +40,7 @@ from basicsr.archs.srvgg_arch import SRVGGNetCompact
 from gfpgan import GFPGANer 
 from queue import Empty, Queue 
 from microstock_utils import parse_metadata_response, safe_output_path
+from offline_image_generator import DEFAULT_MODEL, OfflineImageGenerator
  
 try:
     import rawpy
@@ -70,7 +72,7 @@ ACCENT_BLUE_HOVER = "#2563eb"
 SIDEBAR_BG = ("#f1f5f9", "#0f172a")
 CARD_BG = ("#ffffff", "#1e293b")
 CARD_BORDER = ("#e2e8f0", "#334155")
-APP_VERSION = "1" 
+APP_VERSION = "2" 
 APP_AUTHOR = "jiriproucil <j.proucil@gmail.com>"
 
 TRANSLATIONS = {
@@ -82,6 +84,7 @@ TRANSLATIONS = {
         "menu_metadata": " 📝 METADATA",
         "menu_complete": " 🚀 COMPLETE PROCESS",
         "menu_trends": " 📈 MARKET TRENDS",
+        "menu_generate": " 🎨 GENERATE IMAGES FROM TEXT PROMPTS",
         "menu_settings": " ⚙️ SETTINGS",
         "menu_about": " ℹ️ ABOUT",
         
@@ -137,11 +140,35 @@ TRANSLATIONS = {
         "tree_col_platform": "Stock Agency",
         "tree_col_phrase": "Keyword / Phrase (What to shoot)",
         "trends_empty_hint": "No ideas yet — click GENERATE IDEAS. Suggestions are AI-generated, not verified live search data.",
+
+        "generate_title": "Generate Images from Text Prompts",
+        "generate_model_card": "Offline Model & Hardware",
+        "generate_prompt_card": "Text Prompt",
+        "generate_options_card": "Generation Settings",
+        "generate_output_card": "Output & Preview",
+        "lbl_generation_device": "COMPUTE DEVICE",
+        "lbl_generation_model": "MODEL ID OR LOCAL MODEL FOLDER",
+        "lbl_generation_output": "OUTPUT FOLDER",
+        "lbl_prompt": "PROMPT",
+        "lbl_negative_prompt": "NEGATIVE PROMPT",
+        "lbl_resolution": "RESOLUTION",
+        "lbl_steps": "STEPS",
+        "lbl_guidance": "GUIDANCE",
+        "lbl_seed": "SEED (-1 = RANDOM)",
+        "lbl_count": "NUMBER OF IMAGES",
+        "offline_only": "Offline only (use an already downloaded/local model)",
+        "btn_generate_images": "GENERATE IMAGES",
+        "btn_generating_images": "GENERATING...",
+        "generation_ready": "Ready for local generation",
+        "generation_first_download": "The first model load needs internet; then enable Offline only.",
+        "generation_saved": "Saved: {}",
+        "generation_error": "Image generation failed: {}",
         
         "status_upscale": "Upscale mode",
         "status_metadata": "Metadata mode",
         "status_complete": "Complete mode",
         "status_trends": "AI market ideas",
+        "status_generate": "Offline image generation",
         "status_settings": "Settings",
         "status_about": "About",
         
@@ -252,6 +279,7 @@ TRANSLATIONS = {
         "menu_metadata": " 📝 METADATA",
         "menu_complete": " 🚀 KOMPLETNÍ PROCES",
         "menu_trends": " 📈 TRENDY NA TRHU",
+        "menu_generate": " 🎨 GENEROVAT OBRÁZKY Z TEXTOVÝCH PROMPTŮ",
         "menu_settings": " ⚙️ NASTAVENÍ",
         "menu_about": " ℹ️ O PROGRAMU",
         
@@ -307,11 +335,35 @@ TRANSLATIONS = {
         "tree_col_platform": "Fotobanka",
         "tree_col_phrase": "Klíčové slovo / Téma (Co fotit)",
         "trends_empty_hint": "Zatím žádné nápady — klikněte na VYGENEROVAT NÁPADY. Jde o návrhy AI, ne ověřená živá data vyhledávání.",
+
+        "generate_title": "Generovat obrázky z textových promptů",
+        "generate_model_card": "Offline model a hardware",
+        "generate_prompt_card": "Textový prompt",
+        "generate_options_card": "Nastavení generování",
+        "generate_output_card": "Výstup a náhled",
+        "lbl_generation_device": "VÝPOČETNÍ JEDNOTKA",
+        "lbl_generation_model": "ID MODELU NEBO MÍSTNÍ SLOŽKA MODELU",
+        "lbl_generation_output": "VÝSTUPNÍ SLOŽKA",
+        "lbl_prompt": "PROMPT",
+        "lbl_negative_prompt": "NEGATIVNÍ PROMPT",
+        "lbl_resolution": "ROZLIŠENÍ",
+        "lbl_steps": "POČET KROKŮ",
+        "lbl_guidance": "SÍLA PROMPTU",
+        "lbl_seed": "SEED (-1 = NÁHODNÝ)",
+        "lbl_count": "POČET OBRÁZKŮ",
+        "offline_only": "Pouze offline (použít již stažený nebo místní model)",
+        "btn_generate_images": "GENEROVAT OBRÁZKY",
+        "btn_generating_images": "GENERUJI...",
+        "generation_ready": "Připraveno k místnímu generování",
+        "generation_first_download": "První načtení modelu vyžaduje internet; potom zapněte Pouze offline.",
+        "generation_saved": "Uloženo: {}",
+        "generation_error": "Generování obrázku selhalo: {}",
         
         "status_upscale": "Režim zvětšení",
         "status_metadata": "Režim metadat",
         "status_complete": "Kompletní režim",
         "status_trends": "Nápady AI pro fotobanky",
+        "status_generate": "Offline generování obrázků",
         "status_settings": "Nastavení",
         "status_about": "O programu",
         
@@ -520,12 +572,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         super().__init__() 
  
         self.title("MicrostockForge – Automation Engine")
-        self.geometry("1120x920")
-        self.minsize(900, 620)
+        self.geometry("1250x920")
+        self.minsize(1050, 680)
         self.update_idletasks()
-        x = (self.winfo_screenwidth() - 1120) // 2
+        x = (self.winfo_screenwidth() - 1250) // 2
         y = (self.winfo_screenheight() - 920) // 2
-        self.geometry(f"1120x920+{max(x, 0)}+{max(y, 0)}") 
+        self.geometry(f"1250x920+{max(x, 0)}+{max(y, 0)}") 
  
         self.selected_folder = ctk.StringVar(value="")
         self.selected_folder.trace_add("write", self.save_config)
@@ -556,9 +608,34 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         
         self.limit_file_size = ctk.BooleanVar(value=True)
         self.limit_file_size.trace_add("write", self.save_config) 
+
+        self.image_model_source = ctk.StringVar(value=DEFAULT_MODEL)
+        self.image_device = ctk.StringVar(value="Auto")
+        self.image_output_folder = ctk.StringVar(value=str(APP_DIR / "generated"))
+        self.image_offline_only = ctk.BooleanVar(value=False)
+        self.image_resolution = ctk.StringVar(value="1024 × 1024")
+        self.image_steps = ctk.StringVar(value="25")
+        self.image_guidance = ctk.StringVar(value="7.0")
+        self.image_seed = ctk.StringVar(value="-1")
+        self.image_count = ctk.StringVar(value="1")
+        for variable in (
+            self.image_model_source,
+            self.image_device,
+            self.image_output_folder,
+            self.image_offline_only,
+            self.image_resolution,
+            self.image_steps,
+            self.image_guidance,
+            self.image_seed,
+            self.image_count,
+        ):
+            variable.trace_add("write", self.save_config)
  
         self.processing = False 
         self.running_trends = False 
+        self.generating_images = False
+        self.image_generator = None
+        self.generated_preview_image = None
         self.current_mode = "3" 
         self.current_base_progress = 0.0 
         self.total_files = 1 
@@ -573,11 +650,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.grid_columnconfigure(1, weight=1) 
         self.grid_rowconfigure(0, weight=1) 
  
-        self.sidebar_frame = ctk.CTkFrame(self, width=250, corner_radius=0, fg_color=SIDEBAR_BG)
+        self.sidebar_frame = ctk.CTkFrame(self, width=340, corner_radius=0, fg_color=SIDEBAR_BG)
         self.sidebar_frame.grid(row=0, column=0, sticky="ns")
         self.sidebar_frame.grid_propagate(False)
         self.sidebar_frame.grid_columnconfigure(0, weight=1)
-        self.sidebar_frame.grid_rowconfigure(10, weight=1)  # spacer between nav and version 
+        self.sidebar_frame.grid_rowconfigure(11, weight=1)  # spacer between nav and version 
         logo_path = APP_DIR / "Logo" / "Logo MicrostockForge.png"
         has_logo = False
         if logo_path.exists():
@@ -674,8 +751,21 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         ) 
         self.btn_photo_trends.grid(row=6, column=0, padx=12, pady=4, sticky="ew")
 
+        self.btn_generate_images = ctk.CTkButton(
+            self.sidebar_frame,
+            text=" 🎨 GENERATE IMAGES FROM TEXT PROMPTS",
+            fg_color="transparent",
+            text_color=("gray20", "gray80"),
+            hover_color=("gray80", "gray20"),
+            anchor="w",
+            height=40,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=lambda: self.select_page("generate_images"),
+        )
+        self.btn_generate_images.grid(row=7, column=0, padx=12, pady=4, sticky="ew")
+
         ctk.CTkFrame(self.sidebar_frame, height=1, fg_color=CARD_BORDER).grid(
-            row=7, column=0, sticky="ew", padx=16, pady=12
+            row=8, column=0, sticky="ew", padx=16, pady=12
         )
 
         self.btn_nastaveni = ctk.CTkButton(
@@ -689,7 +779,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             command=lambda: self.select_page("settings"),
         )
-        self.btn_nastaveni.grid(row=8, column=0, padx=12, pady=4, sticky="ew")
+        self.btn_nastaveni.grid(row=9, column=0, padx=12, pady=4, sticky="ew")
 
         self.btn_about = ctk.CTkButton(
             self.sidebar_frame,
@@ -702,7 +792,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             command=lambda: self.select_page("about"),
         )
-        self.btn_about.grid(row=9, column=0, padx=12, pady=4, sticky="ew")
+        self.btn_about.grid(row=10, column=0, padx=12, pady=4, sticky="ew")
 
         self.version_label = ctk.CTkLabel(
             self.sidebar_frame,
@@ -710,7 +800,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=10),
             text_color=("gray55", "gray45"),
         )
-        self.version_label.grid(row=11, column=0, padx=20, pady=(0, 16), sticky="sw")
+        self.version_label.grid(row=12, column=0, padx=20, pady=(0, 16), sticky="sw")
  
         self.content_frame = ctk.CTkFrame(self, fg_color="transparent") 
         self.content_frame.grid(row=0, column=1, sticky="nsew", padx=20, pady=20) 
@@ -720,6 +810,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.create_work_view() 
         self.create_settings_view() 
         self.create_photo_trends_view() 
+        self.create_image_generation_view()
         self.create_about_view() 
  
         sys.stdout = CustomStdout(self.log_from_stdout) 
@@ -1223,6 +1314,157 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             command=self.export_photo_trends_to_txt, 
         ) 
         self.photo_export_btn.grid(row=2, column=0, sticky="ew") 
+
+    def create_image_generation_view(self):
+        self.image_generation_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.image_generation_frame.grid_columnconfigure(0, weight=1)
+        self.image_generation_frame.grid_rowconfigure(0, weight=1)
+
+        scroll = ctk.CTkScrollableFrame(self.image_generation_frame, fg_color="transparent")
+        scroll.grid(row=0, column=0, sticky="nsew")
+        scroll.grid_columnconfigure(0, weight=1)
+
+        self.image_generation_title = ctk.CTkLabel(
+            scroll,
+            text="Generate Images from Text Prompts",
+            font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold"),
+        )
+        self.image_generation_title.pack(fill="x", anchor="w", pady=(0, 20))
+
+        self.image_model_card = CardFrame(scroll, title="Offline Model & Hardware")
+        self.image_model_card.pack(fill="x", pady=(0, 15))
+        model_grid = self.image_model_card.content
+        model_grid.grid_columnconfigure(1, weight=1)
+
+        self.lbl_generation_device = ctk.CTkLabel(
+            model_grid, text="COMPUTE DEVICE", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.lbl_generation_device.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=(0, 10))
+        self.image_device_menu = ctk.CTkOptionMenu(
+            model_grid,
+            values=["Auto", "CUDA", "MPS", "CPU"],
+            variable=self.image_device,
+            width=180,
+        )
+        self.image_device_menu.grid(row=0, column=1, sticky="w", pady=(0, 10))
+
+        self.lbl_generation_model = ctk.CTkLabel(
+            model_grid,
+            text="MODEL ID OR LOCAL MODEL FOLDER",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.lbl_generation_model.grid(row=1, column=0, columnspan=2, sticky="w")
+        self.image_model_entry = ctk.CTkEntry(
+            model_grid,
+            textvariable=self.image_model_source,
+            height=36,
+            placeholder_text=DEFAULT_MODEL,
+        )
+        self.image_model_entry.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 10))
+
+        self.image_offline_checkbox = ctk.CTkCheckBox(
+            model_grid,
+            text="Offline only (use an already downloaded/local model)",
+            variable=self.image_offline_only,
+        )
+        self.image_offline_checkbox.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        self.lbl_generation_output = ctk.CTkLabel(
+            model_grid, text="OUTPUT FOLDER", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.lbl_generation_output.grid(row=4, column=0, columnspan=2, sticky="w")
+        output_row = ctk.CTkFrame(model_grid, fg_color="transparent")
+        output_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        output_row.grid_columnconfigure(0, weight=1)
+        self.image_output_entry = ctk.CTkEntry(
+            output_row, textvariable=self.image_output_folder, height=36
+        )
+        self.image_output_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.image_output_button = ctk.CTkButton(
+            output_row, text="Browse...", width=110, height=36, command=self.browse_generation_output
+        )
+        self.image_output_button.grid(row=0, column=1)
+
+        self.image_prompt_card = CardFrame(scroll, title="Text Prompt")
+        self.image_prompt_card.pack(fill="x", pady=(0, 15))
+        self.lbl_generation_prompt = ctk.CTkLabel(
+            self.image_prompt_card.content, text="PROMPT", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.lbl_generation_prompt.pack(fill="x", anchor="w")
+        self.image_prompt_text = ctk.CTkTextbox(self.image_prompt_card.content, height=105, wrap="word")
+        self.image_prompt_text.pack(fill="x", pady=(4, 10))
+        self.lbl_generation_negative = ctk.CTkLabel(
+            self.image_prompt_card.content,
+            text="NEGATIVE PROMPT",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.lbl_generation_negative.pack(fill="x", anchor="w")
+        self.image_negative_text = ctk.CTkTextbox(self.image_prompt_card.content, height=70, wrap="word")
+        self.image_negative_text.pack(fill="x", pady=(4, 0))
+
+        self.image_options_card = CardFrame(scroll, title="Generation Settings")
+        self.image_options_card.pack(fill="x", pady=(0, 15))
+        options = self.image_options_card.content
+        for column in range(5):
+            options.grid_columnconfigure(column, weight=1)
+
+        option_specs = (
+            ("lbl_generation_resolution", "RESOLUTION", self.image_resolution, ["1024 × 1024", "1216 × 832", "832 × 1216", "768 × 768"]),
+            ("lbl_generation_steps", "STEPS", self.image_steps, None),
+            ("lbl_generation_guidance", "GUIDANCE", self.image_guidance, None),
+            ("lbl_generation_seed", "SEED (-1 = RANDOM)", self.image_seed, None),
+            ("lbl_generation_count", "NUMBER OF IMAGES", self.image_count, ["1", "2", "3", "4"]),
+        )
+        for column, (attr, label_text, variable, values) in enumerate(option_specs):
+            label = ctk.CTkLabel(options, text=label_text, font=ctk.CTkFont(size=11, weight="bold"))
+            label.grid(row=0, column=column, sticky="w", padx=(0, 8))
+            setattr(self, attr, label)
+            if values:
+                control = ctk.CTkOptionMenu(options, variable=variable, values=values, height=35)
+            else:
+                control = ctk.CTkEntry(options, textvariable=variable, height=35)
+            control.grid(row=1, column=column, sticky="ew", padx=(0, 8), pady=(4, 0))
+
+        self.image_generate_button = ctk.CTkButton(
+            scroll,
+            text="GENERATE IMAGES",
+            height=48,
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            fg_color=ACCENT_GREEN,
+            hover_color=ACCENT_GREEN_HOVER,
+            command=self.start_image_generation,
+        )
+        self.image_generate_button.pack(fill="x", pady=(0, 15))
+
+        self.image_output_card = CardFrame(scroll, title="Output & Preview")
+        self.image_output_card.pack(fill="x", pady=(0, 15))
+        self.image_generation_progress = ctk.CTkProgressBar(
+            self.image_output_card.content, height=10, progress_color=ACCENT_GREEN
+        )
+        self.image_generation_progress.pack(fill="x", pady=(0, 8))
+        self.image_generation_progress.set(0)
+        self.image_generation_status = ctk.CTkLabel(
+            self.image_output_card.content,
+            text="Ready for local generation",
+            text_color=("gray35", "gray70"),
+            anchor="w",
+        )
+        self.image_generation_status.pack(fill="x", pady=(0, 8))
+        self.image_generation_hint = ctk.CTkLabel(
+            self.image_output_card.content,
+            text="The first model load needs internet; then enable Offline only.",
+            text_color=("gray50", "gray55"),
+            anchor="w",
+        )
+        self.image_generation_hint.pack(fill="x", pady=(0, 8))
+        self.image_preview_label = ctk.CTkLabel(
+            self.image_output_card.content,
+            text="",
+            height=280,
+            fg_color=("gray92", "gray18"),
+            corner_radius=10,
+        )
+        self.image_preview_label.pack(fill="x")
   
     def create_about_view(self):
         self.about_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
@@ -1417,16 +1659,27 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.custom_model_frame.pack_forget() 
  
     def select_page(self, page_id): 
-        if self.processing and page_id in ["settings", "photo_trends", "about"]: 
+        if self.processing and page_id in ["settings", "photo_trends", "generate_images", "about"]: 
+            return
+        if self.generating_images and page_id != "generate_images":
             return 
  
-        for btn in (self.btn_zveitsit, self.btn_metadata, self.btn_komplet, self.btn_photo_trends, self.btn_nastaveni, self.btn_about): 
+        for btn in (
+            self.btn_zveitsit,
+            self.btn_metadata,
+            self.btn_komplet,
+            self.btn_photo_trends,
+            self.btn_generate_images,
+            self.btn_nastaveni,
+            self.btn_about,
+        ): 
             btn.configure(text_color=("gray20", "gray80")) 
             self._nav_btn_idle(btn) 
  
         self.work_frame.pack_forget() 
         self.settings_frame.pack_forget() 
         self.photo_trends_frame.pack_forget() 
+        self.image_generation_frame.pack_forget()
         self.about_frame.pack_forget() 
  
         if page_id in ["1", "2", "3"]: 
@@ -1463,6 +1716,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             t = TRANSLATIONS[self.language.get()]
             self.set_status(t["status_trends"], ("#d5e3f7", "#1a2f4a")) 
             self.after_idle(self._resize_trends_columns) 
+        elif page_id == "generate_images":
+            self.image_generation_frame.pack(fill="both", expand=True)
+            self._nav_btn_active(self.btn_generate_images)
+            t = TRANSLATIONS[self.language.get()]
+            self.set_status(t["status_generate"], ("#dff5e8", "#173d2b"))
         elif page_id == "settings": 
             self.settings_frame.pack(fill="both", expand=True) 
             self._nav_btn_active(self.btn_nastaveni) 
@@ -1500,6 +1758,96 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         if folder: 
             self.selected_folder.set(folder) 
             self.save_config() 
+
+    def browse_generation_output(self):
+        folder = filedialog.askdirectory(initialdir=self.image_output_folder.get() or str(APP_DIR))
+        if folder:
+            self.image_output_folder.set(folder)
+
+    def start_image_generation(self):
+        if self.generating_images or self.processing:
+            return
+        prompt = self.image_prompt_text.get("1.0", tk.END).strip()
+        if not prompt:
+            messagebox.showwarning(
+                "Prompt",
+                "Enter a text prompt first."
+                if self.language.get() == "English"
+                else "Nejprve zadejte textový prompt.",
+            )
+            return
+        try:
+            width_text, height_text = self.image_resolution.get().replace("×", "x").split("x")
+            options = {
+                "prompt": prompt,
+                "negative_prompt": self.image_negative_text.get("1.0", tk.END).strip(),
+                "model_source": self.image_model_source.get().strip(),
+                "output_dir": self.image_output_folder.get().strip(),
+                "device": self.image_device.get().lower(),
+                "offline_only": self.image_offline_only.get(),
+                "width": int(width_text.strip()),
+                "height": int(height_text.strip()),
+                "steps": int(self.image_steps.get()),
+                "guidance_scale": float(self.image_guidance.get()),
+                "seed": int(self.image_seed.get()),
+                "count": int(self.image_count.get()),
+            }
+            if not options["output_dir"]:
+                raise ValueError("Output folder is empty.")
+        except (TypeError, ValueError) as exc:
+            messagebox.showerror("Invalid settings", str(exc))
+            return
+
+        self.generating_images = True
+        self.image_generate_button.configure(state="disabled", text=self.t("btn_generating_images"))
+        self.image_generation_progress.set(0)
+        self.image_generation_status.configure(text=self.t("btn_generating_images"))
+        threading.Thread(
+            target=self._image_generation_worker,
+            args=(options,),
+            daemon=True,
+        ).start()
+
+    def _image_generation_worker(self, options):
+        try:
+            if self.image_generator is None:
+                self.image_generator = OfflineImageGenerator(logger=self.log)
+
+            def report(value, path):
+                def update():
+                    self.image_generation_progress.set(value)
+                    self.image_generation_status.configure(text=self.t("generation_saved").format(path))
+                    self._show_generated_preview(path)
+                self.run_on_ui(update)
+
+            paths = self.image_generator.generate(progress=report, **options)
+            if paths:
+                self.log(f"[OK] Generated {len(paths)} image(s) in {Path(paths[0]).parent}")
+        except Exception as exc:
+            message = self.t("generation_error").format(exc)
+            self.log(f"[!] {message}")
+            self.run_on_ui(lambda message=message: self.image_generation_status.configure(text=message))
+        finally:
+            self.generating_images = False
+            self.run_on_ui(
+                lambda: self.image_generate_button.configure(
+                    state="normal", text=self.t("btn_generate_images")
+                )
+            )
+
+    def _show_generated_preview(self, path):
+        try:
+            with Image.open(path) as source:
+                preview = source.convert("RGB")
+                preview.thumbnail((720, 420), Image.Resampling.LANCZOS)
+            self.generated_preview_image = ctk.CTkImage(
+                light_image=preview,
+                dark_image=preview,
+                size=preview.size,
+            )
+            self.image_preview_label.configure(image=self.generated_preview_image, text="")
+        except OSError:
+            self.image_preview_label.configure(image=None, text=str(path))
 
     def _process_ui_queue(self): 
         while True: 
@@ -1546,16 +1894,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         return "break" 
 
     def _nav_btn_idle(self, btn): 
+        font_size = 11 if btn is getattr(self, "btn_generate_images", None) else 14
         btn.configure( 
             fg_color="transparent", 
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="normal"), 
+            font=ctk.CTkFont(family="Segoe UI", size=font_size, weight="normal"), 
         ) 
 
     def _nav_btn_active(self, btn):
+        font_size = 11 if btn is getattr(self, "btn_generate_images", None) else 14
         btn.configure(
             fg_color=(ACCENT_COLOR, ACCENT_HOVER),
             text_color="white",
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=font_size, weight="bold"),
         )
 
     def clear_log(self):
@@ -1617,6 +1967,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.btn_metadata.configure(text=t["menu_metadata"])
         self.btn_komplet.configure(text=t["menu_complete"])
         self.btn_photo_trends.configure(text=t["menu_trends"])
+        self.btn_generate_images.configure(text=t["menu_generate"])
         self.btn_nastaveni.configure(text=t["menu_settings"])
         self.btn_about.configure(text=t["menu_about"])
         self.version_label.configure(text=f"v{APP_VERSION} ({'EN' if lang == 'English' else 'CZ'})")
@@ -1719,7 +2070,32 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.tree.heading("phrase", text=t["tree_col_phrase"])
         self.trends_empty_hint.configure(text=t["trends_empty_hint"])
 
-        # 6. Help & About View
+        # 6. Offline text-to-image view
+        self.image_generation_title.configure(text=t["generate_title"])
+        self.image_model_card.update_title_and_subtitle(t["generate_model_card"])
+        self.image_prompt_card.update_title_and_subtitle(t["generate_prompt_card"])
+        self.image_options_card.update_title_and_subtitle(t["generate_options_card"])
+        self.image_output_card.update_title_and_subtitle(t["generate_output_card"])
+        self.lbl_generation_device.configure(text=t["lbl_generation_device"])
+        self.lbl_generation_model.configure(text=t["lbl_generation_model"])
+        self.lbl_generation_output.configure(text=t["lbl_generation_output"])
+        self.lbl_generation_prompt.configure(text=t["lbl_prompt"])
+        self.lbl_generation_negative.configure(text=t["lbl_negative_prompt"])
+        self.lbl_generation_resolution.configure(text=t["lbl_resolution"])
+        self.lbl_generation_steps.configure(text=t["lbl_steps"])
+        self.lbl_generation_guidance.configure(text=t["lbl_guidance"])
+        self.lbl_generation_seed.configure(text=t["lbl_seed"])
+        self.lbl_generation_count.configure(text=t["lbl_count"])
+        self.image_offline_checkbox.configure(text=t["offline_only"])
+        self.image_output_button.configure(text=t["btn_browse"])
+        self.image_generate_button.configure(
+            text=t["btn_generating_images"] if self.generating_images else t["btn_generate_images"]
+        )
+        if not self.generating_images:
+            self.image_generation_status.configure(text=t["generation_ready"])
+        self.image_generation_hint.configure(text=t["generation_first_download"])
+
+        # 7. Help & About View
         self.about_title.configure(text=t["about_title"])
         self.card_models.update_title_and_subtitle(t["card_models_title"], t["card_models_sub"])
         self.lbl_models_desc.configure(text=t["about_models_desc"])
@@ -1764,6 +2140,17 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     self.tile_size.set(data.get("tile_size", "Medium Memory (Tile 256)")) 
                     self.face_fix_weight.set(data.get("face_fix_weight", 0.97)) 
                     self.limit_file_size.set(data.get("limit_file_size", True))
+                    self.image_model_source.set(data.get("image_model_source", DEFAULT_MODEL))
+                    self.image_device.set(data.get("image_device", "Auto"))
+                    self.image_output_folder.set(
+                        data.get("image_output_folder") or str(APP_DIR / "generated")
+                    )
+                    self.image_offline_only.set(data.get("image_offline_only", False))
+                    self.image_resolution.set(data.get("image_resolution", "1024 × 1024"))
+                    self.image_steps.set(data.get("image_steps", "25"))
+                    self.image_guidance.set(data.get("image_guidance", "7.0"))
+                    self.image_seed.set(data.get("image_seed", "-1"))
+                    self.image_count.set(data.get("image_count", "1"))
             except (OSError, json.JSONDecodeError, KeyError): 
                 pass 
 
@@ -1781,6 +2168,15 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "tile_size": self.tile_size.get(), 
             "face_fix_weight": self.face_fix_weight.get(), 
             "limit_file_size": self.limit_file_size.get(), 
+            "image_model_source": self.image_model_source.get(),
+            "image_device": self.image_device.get(),
+            "image_output_folder": self.image_output_folder.get(),
+            "image_offline_only": self.image_offline_only.get(),
+            "image_resolution": self.image_resolution.get(),
+            "image_steps": self.image_steps.get(),
+            "image_guidance": self.image_guidance.get(),
+            "image_seed": self.image_seed.get(),
+            "image_count": self.image_count.get(),
         } 
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:

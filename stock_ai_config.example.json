@@ -10,5 +10,14 @@
   "upscale_multiplier": "2x",
   "tile_size": "Medium Memory (Tile 256)",
   "face_fix_weight": 0.97,
-  "limit_file_size": true
+  "limit_file_size": true,
+  "image_model_source": "stabilityai/stable-diffusion-xl-base-1.0",
+  "image_device": "Auto",
+  "image_output_folder": "",
+  "image_offline_only": false,
+  "image_resolution": "1024 × 1024",
+  "image_steps": "25",
+  "image_guidance": "7.0",
+  "image_seed": "-1",
+  "image_count": "1"
 }
