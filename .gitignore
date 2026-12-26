@@ -93,3 +93,6 @@ ENV/
 Thumbs.db
 *.tmp
 *.log
+
+.metadata-tools/
+!tests/fixtures/*.heic

@@ -10,11 +10,12 @@ import shutil
 import threading
 import time
 import uuid
+from embedded_metadata import stock_tags
 from version import APP_VERSION
 from pathlib import Path
 
-from microstock_utils import (RAW_EXTENSIONS, upright_image, profiled_rgb, publish_new_file, safe_output_path, save_stock_jpeg,
-                              write_embedded_metadata, write_json_atomic, write_stock_csv_files)
+from microstock_utils import (RAW_EXTENSIONS, open_stock_image, upright_image, profiled_rgb, publish_new_file, safe_output_path, save_stock_jpeg,
+                              transfer_metadata, write_embedded_metadata, write_json_atomic, write_stock_csv_files)
 
 
 def fingerprint(path):
@@ -428,16 +429,16 @@ class BatchQueue:
     @staticmethod
     def _copy_jpg(source_path, target):
         """Create a JPG copy for a manually described source, without any AI."""
-        from PIL import Image
         with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
         try:
             if source_path.suffix.lower() in {".jpg", ".jpeg"}:
                 shutil.copy2(source_path, temporary)
             else:
-                with Image.open(source_path) as source:
+                with open_stock_image(source_path) as source:
                     image = profiled_rgb(upright_image(source))
                     save_stock_jpeg(image, temporary)
+                    transfer_metadata(source_path, temporary, image.size)
             publish_new_file(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -485,12 +486,7 @@ class BatchQueue:
                     metadata = clean_metadata(**item["metadata"])
                     title, description, keywords = metadata["title"], metadata["description"], metadata["keywords"]
                     write_embedded_metadata(target, max_jpeg_bytes=max_jpeg_bytes,
-                        exif_data={"Exif.Image.XPTitle": title, "Exif.Image.XPComment": description,
-                                   "Exif.Image.XPKeywords": ", ".join(keywords)},
-                        iptc_data={"Iptc.Application2.ObjectName": title[:64],
-                                   "Iptc.Application2.Caption": description, "Iptc.Application2.Keywords": keywords},
-                        xmp_data={"Xmp.dc.title": title, "Xmp.dc.description": description,
-                                  "Xmp.dc.subject": keywords})
+                                            **stock_tags(title, description, keywords))
                     records.append({"filename": str(target), **metadata})
                     exported.append(item)
                 except Exception as exc:

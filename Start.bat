@@ -35,6 +35,8 @@ if not exist ".microstockforge-3-runtime-ready" (
   if errorlevel 1 goto :failed
 )
 
+"venv\Scripts\python.exe" metadata_runtime.py
+if errorlevel 1 goto :failed
 "venv\Scripts\python.exe" app.py
 if errorlevel 1 goto :failed
 exit /b 0

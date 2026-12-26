@@ -34,9 +34,8 @@ class StudioPatchTests(unittest.TestCase):
         for name in ("sample.jpg", "sample.tif", "exif.heic", "container.heic"):
             with self.subTest(name=name):
                 source = self.folder / name
-                if name == "container.heic":
-                    photo.info["exif"] = tags.tobytes()
-                    photo.save(source, format="HEIF")
+                if name.endswith(".heic"):
+                    source.write_bytes((Path(__file__).parent / "fixtures" / name).read_bytes())
                 else:
                     photo.save(source, exif=tags)
                 def upscale(image, **_kwargs):

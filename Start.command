@@ -33,6 +33,7 @@ if [ ! -f ".microstockforge-3-runtime-ready" ]; then
   }
 fi
 
+"venv/bin/python" metadata_runtime.py || exit 1
 "venv/bin/python" app.py
 status=$?
 if [ "$status" -ne 0 ]; then

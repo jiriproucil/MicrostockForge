@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PIL import Image, ImageCms
-import pyexiv2
 
 from app import FinalStockAIEnhancerApp as Studio
 from batch_queue import BatchQueue
@@ -205,12 +204,13 @@ class StudioV302RegressionTests(unittest.TestCase):
         source = self.folder / "scan.tif"
         lab = ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB"))
         Image.new("LAB", (32, 24)).save(source, icc_profile=lab.tobytes())
-        self.assertIn("Exif.Image.InterColorProfile", read_embedded_metadata(source)[0])
+        with Image.open(source) as image:
+            self.assertEqual(image.tag_v2[34675], lab.tobytes())
         target = Studio.gui_process_image_ai(self.worker, source, False, None, None)
         with Image.open(target) as image:
             profile = ImageCms.ImageCmsProfile(BytesIO(image.info["icc_profile"]))
             self.assertEqual((image.mode, profile.profile.xcolor_space.strip()), ("RGB", "RGB"))
-        self.assertNotIn("Exif.Image.InterColorProfile", read_embedded_metadata(target)[0])
+            self.assertNotIn(34675, image.getexif())
 
     def test_converted_jpeg_strips_tiff_structure_and_stale_thumbnail_orientation(self):
         tif = self.folder / "scan.tif"
@@ -234,9 +234,7 @@ class StudioV302RegressionTests(unittest.TestCase):
         exif_obj = Image.Exif()
         exif_obj[274] = 6
         Image.new("RGB", (80, 60), "blue").save(portrait, "JPEG", exif=exif_obj)
-        with pyexiv2.ImageData(portrait.read_bytes()) as imd:
-            imd.modify_exif({"Exif.Thumbnail.Orientation": "6", "Exif.Image.Artist": "Camera"})
-            portrait.write_bytes(imd.get_bytes())
+        write_embedded_metadata(portrait, exif_data={"Exif.Thumbnail.Orientation": "6", "Exif.Image.Artist": "Camera"})
         with patch("app.stability_upscale", side_effect=lambda img, **_: img.resize((120, 160))):
             upscaled = Studio.gui_process_image_ai(
                 self.worker, portrait, True, None, None,

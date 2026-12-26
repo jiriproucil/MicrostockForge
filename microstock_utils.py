@@ -10,6 +10,10 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
+from embedded_metadata import (ImageLimitError, JPEG_RESOLUTION, has_heif_transform, limit_jpeg_bytes,
+                               read_embedded_metadata, sanitize_converted_metadata, transfer_metadata,
+                               write_embedded_metadata)
+
 RAW_EXTENSIONS = {
     ".cr2", ".nef", ".arw", ".dng", ".orf", ".rw2", ".pef", ".raf", ".crw",
     ".erf", ".kdc", ".mrw", ".sr2", ".srf",
@@ -131,26 +135,36 @@ def publish_new_file(staged: Path, target: Path) -> None:
     staged.unlink()
 
 
+try:
+    from pi_heif import register_heif_opener
+    register_heif_opener()
+except (ImportError, OSError) as exc:
+    _HEIF_ERROR = str(exc)
+else:
+    _HEIF_ERROR = None
+
+
+def open_stock_image(path):
+    from PIL import Image
+
+    if Path(path).suffix.lower() in {".heic", ".heif"} and _HEIF_ERROR:
+        raise OSError("HEIC decoder unavailable. Run Start again. / Chybí dekodér HEIC. "
+                      "Spusťte aplikaci přes Start. " + _HEIF_ERROR)
+    return Image.open(path)
+
+
 def upright_image(image):
     """Respect decoder rotation, including HEIF files carrying only EXIF orientation."""
     from PIL import ImageOps
 
-    if image.format == "HEIF" and image.info.get("original_orientation"):
-        # libheif applies container transforms. pillow-heif clears EXIF even
-        # when the file has no container rotation or mirror.
-        heif = getattr(image, "_heif_file", None)
-        if heif is not None:
-            frame = getattr(heif[image.tell()], "_c_image", None)
-            transforms = getattr(frame, "transformations", None)
-            if transforms is not None and not any(t[0] in ("irot", "imir") for t in transforms):
-                image.getexif()[274] = image.info["original_orientation"]
+    original = image.info.get("original_orientation")
+    if image.format == "HEIF" and original and original != 1 and not has_heif_transform(image.filename):
+        image.getexif()[274] = original
     return ImageOps.exif_transpose(image)
 
 
 def metadata_preview(path, size=1024):
-    from PIL import Image
-
-    with Image.open(path) as source:
+    with open_stock_image(path) as source:
         source.draft("RGB", (size, size))
         image = upright_image(source)
         image.thumbnail((size, size))
@@ -187,67 +201,6 @@ def profiled_rgb(image, *, to_srgb=False):
 MAX_JPEG_BYTES = 46 * 1024 * 1024
 
 
-class ImageLimitError(ValueError):
-    retryable = False
-
-
-JPEG_RESOLUTION = {"XResolution": "300/1", "YResolution": "300/1", "ResolutionUnit": "2"}
-
-_NON_JPEG_TIFF_TAGS = {
-    "BitsPerSample", "Compression", "PhotometricInterpretation", "SamplesPerPixel",
-    "PlanarConfiguration", "StripOffsets", "RowsPerStrip", "StripByteCounts",
-    "TileWidth", "TileLength", "TileOffsets", "TileByteCounts", "Predictor",
-    "SampleFormat", "ExtraSamples", "FillOrder", "SubIFDs", "ColorMap",
-    "TransferFunction", "InterColorProfile", "XMLPacket", "JPEGProc", "JPEGInterchangeFormat",
-    "JPEGInterchangeFormatLength", "YCbCrCoefficients", "YCbCrSubSampling",
-    "DNGVersion", "DNGBackwardVersion", "CFARepeatPatternDim", "CFAPattern",
-    "LinearizationTable", "BlackLevelRepeatDim", "BlackLevel", "WhiteLevel",
-    "DefaultScale", "DefaultCropOrigin", "DefaultCropSize", "ColorMatrix1",
-    "ColorMatrix2", "CameraCalibration1", "CameraCalibration2", "AnalogBalance",
-    "AsShotNeutral", "AsShotWhiteXY", "OpcodeList1", "OpcodeList2", "OpcodeList3",
-    "RawDataUniqueID", "OriginalRawFileData", "MaskedAreas",
-}
-
-
-def sanitize_converted_metadata(
-    exif_data: dict | None,
-    xmp_data: dict | None,
-    size: tuple[int, int],
-) -> tuple[dict | None, dict | None]:
-    """Strip stale container/thumbnail tags and update geometry & 300 DPI for a new JPEG."""
-    width, height = size
-    cleaned_exif = None
-    if exif_data:
-        cleaned_exif = {
-            k: v for k, v in exif_data.items()
-            if not k.startswith(("Exif.Thumbnail.", "Exif.SubImage", "Exif.SubThumb"))
-            and not (k.startswith("Exif.Image.") and k[len("Exif.Image."):] in _NON_JPEG_TIFF_TAGS)
-        }
-        for key, value in (("Orientation", 1), ("ImageWidth", width), ("ImageLength", height),
-                           *JPEG_RESOLUTION.items()):
-            if "Exif.Image." + key in cleaned_exif:
-                cleaned_exif["Exif.Image." + key] = str(value)
-        for key, value in (("PixelXDimension", width), ("PixelYDimension", height)):
-            if "Exif.Photo." + key in cleaned_exif:
-                cleaned_exif["Exif.Photo." + key] = str(value)
-
-    cleaned_xmp = None
-    if xmp_data:
-        cleaned_xmp = {
-            k: v for k, v in xmp_data.items()
-            if not (k.startswith("Xmp.tiff.") and k[len("Xmp.tiff."):] in _NON_JPEG_TIFF_TAGS)
-        }
-        for key, value in (("Orientation", 1), ("ImageWidth", width), ("ImageLength", height),
-                           *JPEG_RESOLUTION.items()):
-            if "Xmp.tiff." + key in cleaned_xmp:
-                cleaned_xmp["Xmp.tiff." + key] = str(value)
-        for key, value in (("PixelXDimension", width), ("PixelYDimension", height)):
-            if "Xmp.exif." + key in cleaned_xmp:
-                cleaned_xmp["Xmp.exif." + key] = str(value)
-
-    return cleaned_exif or None, cleaned_xmp or None
-
-
 def save_stock_jpeg(image, destination, *, icc_profile=None):
     from PIL import Image
 
@@ -255,116 +208,6 @@ def save_stock_jpeg(image, destination, *, icc_profile=None):
     exif[282], exif[283], exif[296] = 300, 300, 2
     image.save(destination, "JPEG", quality=100, subsampling=0, dpi=(300, 300),
                exif=exif, icc_profile=icc_profile or image.info.get("icc_profile"))
-
-
-def limit_jpeg_bytes(payload, limit):
-    """Fit a JPEG, including its metadata, before publishing it atomically."""
-    if not limit or len(payload) <= limit:
-        return payload
-    from io import BytesIO
-    from PIL import Image
-    import pyexiv2
-
-    overhead = 0
-    with Image.open(BytesIO(payload)) as pixels, pyexiv2.ImageData(payload) as metadata:
-        xmp = metadata.read_xmp()
-        resolution_xmp = {"Xmp.tiff." + key: value for key, value in JPEG_RESOLUTION.items()
-                          if "Xmp.tiff." + key in xmp}
-        for subsampling, qualities in ((0, range(99, 79, -1)), (2, range(95, 79, -1))):
-            for quality in qualities:
-                encoded = BytesIO()
-                pixels.save(encoded, "JPEG", quality=quality, subsampling=subsampling,
-                            dpi=(300, 300), icc_profile=pixels.info.get("icc_profile"))
-                if encoded.tell() + overhead > limit:
-                    continue
-                with pyexiv2.ImageData(encoded.getvalue()) as candidate:
-                    metadata.copy_to_another_image(candidate, icc=False)
-                    candidate.modify_exif({"Exif.Image." + key: value for key, value in JPEG_RESOLUTION.items()})
-                    if resolution_xmp:
-                        candidate.modify_xmp(resolution_xmp)
-                    result = candidate.get_bytes()
-                if len(result) <= limit:
-                    return result
-                overhead = max(0, len(result) - encoded.tell())
-    raise ImageLimitError("JPEG exceeds the size limit at quality 80. Reduce the scale or disable the size limit. / "
-                          "JPG překračuje limit i při kvalitě 80. Zmenšete zvětšení nebo vypněte limit velikosti.")
-
-
-def _image_data_factory(factory: Callable[[bytes], object] | None = None):
-    if factory is not None:
-        return factory
-    import pyexiv2
-
-    return pyexiv2.ImageData
-
-
-def _close_image_data(image) -> None:
-    close = getattr(image, "close", None)
-    if callable(close):
-        close()
-
-
-def read_embedded_metadata(
-    image_path: str | Path,
-    *,
-    image_data_factory: Callable[[bytes], object] | None = None,
-) -> tuple[dict, dict, dict]:
-    """Read metadata from bytes so Windows Unicode paths never reach Exiv2."""
-    payload = Path(image_path).read_bytes()
-    image = _image_data_factory(image_data_factory)(payload)
-    try:
-        return image.read_exif(), image.read_iptc(), image.read_xmp()
-    finally:
-        _close_image_data(image)
-
-
-def write_embedded_metadata(
-    image_path: str | Path,
-    *,
-    exif_data: dict | None = None,
-    iptc_data: dict | None = None,
-    xmp_data: dict | None = None,
-    max_jpeg_bytes: int | None = None,
-    image_data_factory: Callable[[bytes], object] | None = None,
-) -> None:
-    """Modify metadata in memory and atomically replace the original image.
-
-    Python handles the filesystem path, including accents and other Unicode
-    characters. Exiv2 receives only image bytes, avoiding its Windows path
-    encoding failures. The original file stays untouched if metadata writing
-    fails before the replacement is complete.
-    """
-    target = Path(image_path)
-    image = _image_data_factory(image_data_factory)(target.read_bytes())
-    try:
-        if exif_data:
-            image.modify_exif(exif_data)
-        if iptc_data:
-            image.modify_iptc(iptc_data)
-        if xmp_data:
-            image.modify_xmp(xmp_data)
-        updated_payload = image.get_bytes()
-    finally:
-        _close_image_data(image)
-
-    updated_payload = limit_jpeg_bytes(updated_payload, max_jpeg_bytes)
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=f".{target.stem}.",
-            suffix=".metadata.tmp",
-            delete=False,
-        ) as temporary:
-            temporary.write(updated_payload)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-            temporary_path = Path(temporary.name)
-        os.replace(temporary_path, target)
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
 
 
 def write_json_atomic(path: str | Path, data, *, indent: int = 2) -> None:

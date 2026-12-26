@@ -39,4 +39,5 @@ if [ ! -f ".microstockforge-3-runtime-ready" ]; then
   "venv/bin/python" install_dependencies.py || exit 1
 fi
 
+"venv/bin/python" metadata_runtime.py || exit 1
 exec "venv/bin/python" app.py

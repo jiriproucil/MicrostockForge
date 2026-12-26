@@ -5,7 +5,7 @@ import tkinter as tk
 
 from PIL import Image, ImageOps, ImageTk
 from pathlib import Path
-from microstock_utils import RAW_EXTENSIONS, profiled_rgb, upright_image
+from microstock_utils import RAW_EXTENSIONS, open_stock_image, profiled_rgb, upright_image
 
 
 class ThumbnailGallery(tk.Canvas):
@@ -184,7 +184,7 @@ class ThumbnailGallery(tk.Canvas):
                 except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError):
                     image = Image.fromarray(raw.postprocess(half_size=True, use_camera_wb=True))
         else:
-            with Image.open(path) as source:
+            with open_stock_image(path) as source:
                 source.draft("RGB", size)
                 image = upright_image(source)
                 image.thumbnail(size)

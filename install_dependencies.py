@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from metadata_runtime import ensure_tool
+
 
 APP_DIR = Path(__file__).resolve().parent
 READY_MARKER = APP_DIR / ".microstockforge-3-runtime-ready"
@@ -85,7 +87,7 @@ def verify_runtime() -> str:
         "torch": "torch",
         "torchvision": "torchvision",
         "Pillow": "PIL",
-        "pyexiv2": "pyexiv2",
+        "HEIF decoder": "pi_heif",
         "Real-ESRGAN": "realesrgan",
         "BasicSR": "basicsr",
         "GFPGAN": "gfpgan",
@@ -128,8 +130,9 @@ def main() -> int:
         run_pip("install", "--upgrade", "pip", "setuptools", "wheel")
         install_pytorch()
         run_pip("install", "-r", str(REQUIREMENTS))
+        ensure_tool()
         backend = verify_runtime()
-    except (subprocess.CalledProcessError, RuntimeError) as exc:
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         READY_MARKER.unlink(missing_ok=True)
         print(f"\nSETUP FAILED: {exc}")
         print("Check your internet connection, free disk space and NVIDIA driver, then run Start again.")

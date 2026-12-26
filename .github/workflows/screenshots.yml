@@ -23,8 +23,9 @@ jobs:
       - name: Install UI-only dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth python3-tk
-          python -m pip install customtkinter pillow pillow-heif 'numpy<2' requests filelock pyexiv2 'scikit-image==0.26.0'
+          sudo apt-get install -y xvfb xauth python3-tk perl
+          python -m pip install customtkinter pillow pi-heif==1.4.0 'numpy<2' requests filelock 'scikit-image==0.26.0'
+          python metadata_runtime.py
       - name: Test helpers and capture actual interface
         run: |
           python -m unittest discover -s tests -v

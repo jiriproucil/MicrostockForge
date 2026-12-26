@@ -25,10 +25,9 @@ class ImageOutputTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
         self.worker = SimpleNamespace(log=Mock(), load_image_path=Image.open, stop_event=threading.Event())
-        for name in ("read_embedded_metadata", "write_embedded_metadata"):
-            stub = patch.object(self.module, name, return_value=({}, {}, {}))
-            stub.start()
-            self.addCleanup(stub.stop)
+        stub = patch.object(self.module, "transfer_metadata")
+        stub.start()
+        self.addCleanup(stub.stop)
 
     def convert(self, path):
         return self.methods.gui_process_image_ai(self.worker, path, False, None, None)

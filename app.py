@@ -26,11 +26,12 @@ from batch_queue import BatchQueue, clean_metadata
 from collections import deque
 from studio_ui import StudioWorkspace, StudioSidebar
 from version import APP_AUTHOR, APP_VERSION
+from embedded_metadata import stock_tags
 from queue import Empty, Queue 
 from microstock_utils import (
-    RAW_EXTENSIONS, IMAGE_EXTENSIONS, MAX_JPEG_BYTES, JPEG_RESOLUTION, save_stock_jpeg,
+    RAW_EXTENSIONS, IMAGE_EXTENSIONS, MAX_JPEG_BYTES, open_stock_image, save_stock_jpeg,
     interruptible_request, library_image_files, limit_jpeg_bytes, metadata_preview,
-    sanitize_converted_metadata, upright_image,
+    transfer_metadata, upright_image,
     RequestPacer, gemini_answer,
     blend_face_restoration,
     canonical_compute_engine,
@@ -39,7 +40,6 @@ from microstock_utils import (
     parse_trend_rows,
     profiled_rgb,
     publish_new_file,
-    read_embedded_metadata,
     release_accelerator_memory,
     safe_output_path,
     write_embedded_metadata,
@@ -77,12 +77,6 @@ try:
 except ImportError:
     rawpy = None
 
-try:
-    from pillow_heif import register_heif_opener
-    register_heif_opener()
-except ImportError:
-    pass
- 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
@@ -1379,7 +1373,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             f"Version: {APP_VERSION}\n"
             f"Author: {APP_AUTHOR}\n"
             f"Face Restoration Model: GFPGAN v1.4 (Clean Arch)\n"
-            f"Metadata Engine: pyexiv2 (EXIF, IPTC, XMP standard)\n"
+            f"Metadata Engine: ExifTool (EXIF, IPTC, XMP standard)\n"
             f"Runtime Environment: Python {sys.version.split()[0]} | CTk {ctk.__version__}"
         )
 
@@ -1907,7 +1901,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             f"{t['about_app_version']}: {APP_VERSION}\n"
             f"{t['about_app_author']}: {APP_AUTHOR}\n"
             f"{t['about_app_face']}: GFPGAN v1.4 (Clean Arch)\n"
-            f"{t['about_app_meta']}: pyexiv2 (EXIF, IPTC, XMP standard)\n"
+            f"{t['about_app_meta']}: ExifTool (EXIF, IPTC, XMP standard)\n"
             f"{t['about_app_env']}: Python {sys.version.split()[0]} | CTk {ctk.__version__}"
         ))
 
@@ -2732,7 +2726,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 rgb_data = raw.postprocess(use_camera_wb=True)
                 return Image.fromarray(rgb_data)
         else:
-            return Image.open(file_path)
+            return open_stock_image(file_path)
 
     def gui_process_image_ai(
         self,
@@ -2752,13 +2746,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             raise FileExistsError(f"Output already exists: {new_jpg_path}")
 
         copy_jpeg = not use_upscale and file_path.suffix.lower() in {".jpg", ".jpeg"}
-        exif_data, iptc_data, xmp_data = None, None, None
-        if not copy_jpeg:
-            try:
-                exif_data, iptc_data, xmp_data = read_embedded_metadata(file_path)
-            except (OSError, RuntimeError) as metadata_error:
-                self.log(f"   [!] Original metadata could not be read: {metadata_error}")
-
         with tempfile.NamedTemporaryFile(dir=new_jpg_path.parent, suffix=".tmp", delete=False) as stream:
             temp_jpg_path = Path(stream.name)
         try:
@@ -2850,14 +2837,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
                     profile = img_final.info.get("icc_profile") or img_rgb.info.get("icc_profile")
                     save_stock_jpeg(img_final, temp_jpg_path, icc_profile=profile)
-                    exif_data, xmp_data = sanitize_converted_metadata(exif_data, xmp_data, img_final.size)
-
-            if not copy_jpeg:
-                try:
-                    write_embedded_metadata(temp_jpg_path, exif_data=exif_data,
-                                            iptc_data=iptc_data, xmp_data=xmp_data)
-                except (OSError, RuntimeError) as metadata_error:
-                    self.log(f"   [!] Original metadata could not be copied: {metadata_error}")
+                    transfer_metadata(file_path, temp_jpg_path, img_final.size)
 
             if limit_file_size and temp_jpg_path.stat().st_size > MAX_JPEG_BYTES:
                 self.log("   [!] Optimizing JPEG quality to fit the 46 MB limit including metadata.")
@@ -3024,25 +3004,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             if not keywords: 
                 self.log("   [!] No keywords found in AI response — metadata skipped.") 
                 return None
-            write_embedded_metadata(
-                image_path,
-                exif_data={
-                    "Exif.Image.XPTitle": title,
-                    "Exif.Image.XPComment": description,
-                    "Exif.Image.XPKeywords": ", ".join(keywords),
-                },
-                iptc_data={
-                    "Iptc.Application2.ObjectName": title[:64],
-                    "Iptc.Application2.Caption": description,
-                    "Iptc.Application2.Keywords": keywords,
-                },
-                xmp_data={
-                    "Xmp.dc.title": title,
-                    "Xmp.dc.description": description,
-                    "Xmp.dc.subject": keywords,
-                },
-            )
-            self.log("   [OK] Metadata written via exiv2.")
+            write_embedded_metadata(image_path, **stock_tags(title, description, keywords))
+            self.log("   [OK] Metadata written via ExifTool.")
             return {
                 "filename": str(image_path),
                 "title": title,
@@ -3050,7 +3013,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 "keywords": list(keywords),
             }
         except Exception as ex: 
-            self.log(f"   [!] exiv2 subsystem error: {ex}") 
+            self.log(f"   [!] ExifTool error: {ex}")
             return None
  
     def request_stop(self):
