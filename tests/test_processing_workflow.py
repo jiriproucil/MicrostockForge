@@ -101,7 +101,7 @@ class WorkflowTests(unittest.TestCase):
             self.app.stop_event.set()
         return engines
 
-    def prepare(self, path, *args):
+    def prepare(self, path, *args, output_path=None):
         self.events.append("prepare " + path.name)
         if self.stop_at == "prepare":
             self.app.stop_event.set()

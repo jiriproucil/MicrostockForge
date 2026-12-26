@@ -3,8 +3,8 @@ name: Refresh UI screenshots
 on:
   workflow_dispatch:
   push:
-    branches: ["main", "v2.*"]
-    paths: ["app.py", "scripts/capture_screenshots.py", ".github/workflows/screenshots.yml"]
+    branches: ["main"]
+    paths: ["app.py", "queue_ui.py", "gallery_ui.py", "batch_queue.py", "scripts/capture_screenshots.py", ".github/workflows/screenshots.yml"]
 
 permissions:
   contents: read

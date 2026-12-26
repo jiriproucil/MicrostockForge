@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import tempfile
 from pathlib import Path
 from typing import Callable
+
+RAW_EXTENSIONS = {
+    ".cr2", ".nef", ".arw", ".dng", ".orf", ".rw2", ".pef", ".raf", ".crw",
+    ".erf", ".kdc", ".mrw", ".sr2", ".srf",
+}
 
 
 def release_accelerator_memory() -> None:
@@ -35,16 +41,61 @@ def safe_output_path(source_path: str | Path) -> Path:
 
     safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "_", source.stem).strip("_") or "image"
     candidate = output_dir / f"{safe_stem}.jpg"
-    if not candidate.exists():
+    if not os.path.lexists(candidate):
         return candidate
 
     source_type = source.suffix.lower().lstrip(".") or "image"
     candidate = output_dir / f"{safe_stem}__{source_type}.jpg"
     counter = 2
-    while candidate.exists():
+    while os.path.lexists(candidate):
         candidate = output_dir / f"{safe_stem}__{source_type}_{counter}.jpg"
         counter += 1
     return candidate
+
+
+def publish_new_file(staged: Path, target: Path) -> None:
+    """Publish a complete file in the same directory without replacing someone else's file."""
+    if os.name == "nt":
+        os.rename(staged, target)  # Windows refuses to replace an existing name.
+        return
+    try:
+        os.link(staged, target)
+    except FileExistsError:
+        if not staged.samefile(target):
+            raise
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        # FAT and some network volumes do not support hard links. Claim the
+        # name exclusively before replacing our own empty file.
+        target.touch(exist_ok=False)
+        try:
+            os.replace(staged, target)
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
+        return
+    staged.unlink()
+
+
+def profiled_rgb(image, *, to_srgb=False):
+    """Return RGB pixels with a matching ICC profile for JPEG encoding."""
+    from io import BytesIO
+    from PIL import ImageCms
+
+    profile = image.info.get("icc_profile")
+    if profile:
+        try:
+            source = ImageCms.ImageCmsProfile(BytesIO(profile))
+            if to_srgb or source.profile.xcolor_space.strip() != "RGB":
+                srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+                pixels = image.convert("RGB") if image.mode in ("P", "RGBA") else image
+                return ImageCms.profileToProfile(pixels, source, srgb, outputMode="RGB")
+        except (OSError, ValueError, ImageCms.PyCMSError):
+            profile = None
+    rgb = image.convert("RGB")
+    rgb.info["icc_profile"] = profile
+    return rgb
 
 
 def _image_data_factory(factory: Callable[[bytes], object] | None = None):
@@ -279,6 +330,10 @@ CSV_FORMATS = {
 }
 
 
+# Adobe Stock rejects more than 49 keywords; Shutterstock accepts 50.
+CSV_KEYWORD_LIMITS = {"adobe_stock": 49, "shutterstock": 50}
+
+
 def _csv_text(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
@@ -297,7 +352,8 @@ def stock_csv_rows(records, agency: str) -> list[list[str]]:
         title = _csv_text(record.get("title"))
         description = _csv_text(record.get("description")) or title
         cleaned = (_csv_text(str(k).replace(",", " ")) for k in record.get("keywords", []))
-        keywords = ", ".join(k for k in cleaned if k)
+        # Keywords are ordered by importance, so the limit drops the least important ones.
+        keywords = ", ".join([k for k in cleaned if k][:CSV_KEYWORD_LIMITS[agency]])
         if agency == "adobe_stock":
             rows.append([filename, title[:200], keywords, "", ""])
         else:

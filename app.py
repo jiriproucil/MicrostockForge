@@ -28,6 +28,7 @@ import requests
 import io 
 import re 
 import shutil
+import tempfile
 import threading 
 import json 
 import sys 
@@ -40,19 +41,24 @@ import customtkinter as ctk
 import numpy as np 
 import torch 
 import pyexiv2 
-from PIL import Image 
+from PIL import Image, ImageOps
 from realesrgan import RealESRGANer 
 from basicsr.archs.rrdbnet_arch import RRDBNet 
 from basicsr.archs.srvgg_arch import SRVGGNetCompact 
 from gfpgan import GFPGANer 
+from batch_queue import BatchQueue, clean_metadata
+from queue_ui import QueueWindow
 from queue import Empty, Queue 
 from microstock_utils import (
+    RAW_EXTENSIONS,
     RequestPacer,
     blend_face_restoration,
     canonical_compute_engine,
     parse_metadata_response,
     parse_retry_delay,
     parse_trend_rows,
+    profiled_rgb,
+    publish_new_file,
     read_embedded_metadata,
     release_accelerator_memory,
     safe_output_path,
@@ -104,8 +110,7 @@ CONFIG_FILE = APP_DIR / "stock_ai_config.json"
 IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp",
     ".heic", ".heif",
-    ".cr2", ".nef", ".arw", ".dng", ".orf", ".rw2", ".pef", ".raf", ".crw", ".erf", ".kdc", ".mrw", ".sr2", ".srf"
-}
+} | RAW_EXTENSIONS
 ACCENT_COLOR = "#2563eb"
 ACCENT_HOVER = "#1d4ed8"
 ACCENT_GREEN = "#10b981"
@@ -115,8 +120,9 @@ ACCENT_BLUE_HOVER = "#2563eb"
 SIDEBAR_BG = ("#f1f5f9", "#0f172a")
 CARD_BG = ("#ffffff", "#1e293b")
 CARD_BORDER = ("#e2e8f0", "#334155")
-APP_VERSION = "2.2" 
+APP_VERSION = "2.3"
 APP_AUTHOR = "jiriproucil <j.proucil@gmail.com>"
+MAX_JPEG_BYTES = 46 * 1024 * 1024
 DEFAULT_ONLINE_METADATA_PROFILE = f"Google Gemini | {DEFAULT_ONLINE_METADATA_MODEL}"
 
 TRANSLATIONS = {
@@ -168,6 +174,8 @@ TRANSLATIONS = {
         "btn_start_action": "START ACTION",
         "btn_working": "Working on tasks...",
         "btn_stop": "STOP",
+        "btn_queue": "IMAGES & METADATA",
+        "msg_no_images": "No supported image files found in the selected folder.",
         "btn_stopping": "Stopping...",
         "log_stop_requested": "[■] Stop requested. Processing stops after the current step; finished files are kept.",
         "log_stopped": "Stopped by user: {} file(s) were not processed.",
@@ -416,6 +424,8 @@ TRANSLATIONS = {
         "btn_start_action": "SPUSTIT AKCI",
         "btn_working": "Zpracovávám úlohy...",
         "btn_stop": "STOP",
+        "btn_queue": "OBRÁZKY A METADATA",
+        "msg_no_images": "Ve vybrané složce nebyly nalezeny žádné podporované soubory obrázků.",
         "btn_stopping": "Zastavuji...",
         "log_stop_requested": "[■] Požadavek na zastavení. Zpracování skončí po aktuálním kroku, hotové soubory zůstanou.",
         "log_stopped": "Zastaveno uživatelem: {} soubor(ů) nebylo zpracováno.",
@@ -824,6 +834,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         ):
             variable.trace_add("write", self.save_config)
  
+        self.batch_queue = None
+        self.queue_window = None
+        self.review_exporting = False
         self.processing = False 
         self.stop_event = threading.Event()
         self.gemini_pacer = RequestPacer(GEMINI_MIN_REQUEST_INTERVAL)
@@ -1379,6 +1392,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             command=self.request_stop,
         )
         self.stop_btn.pack(fill="x", pady=(0, 10))
+
+        self.queue_button = ctk.CTkButton(
+            self.work_scroll, text=self.t("btn_queue"),
+            height=38, command=self.open_queue_window,
+        )
+        self.queue_button.pack(fill="x", pady=(0, 10))
  
         # Progress bar + percent label: side-by-side layout with transparent background
         # to avoid overlapping and visible background box artifacts.
@@ -2156,6 +2175,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
     def _sync_complete_upscale_model(self, *_args):
         """Keep the shared Upscale Settings model aligned with Complete Process."""
+        if self._loading_config:
+            return
         if self.complete_upscale_mode.get() != "Offline":
             return
         selected_model = self.complete_upscale_model.get()
@@ -2267,6 +2288,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
         if page_id in ["1", "2", "3"]: 
             self.current_mode = page_id 
+            self.queue_button.pack_forget()
+            if page_id != "1":
+                self.queue_button.pack(fill="x", pady=(0, 10), before=self.progress_wrapper)
             self.work_frame.pack(fill="both", expand=True) 
             self.upscale_backend_work_card.pack_forget()
             self.metadata_backend_work_card.pack_forget()
@@ -2355,7 +2379,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.image_output_folder.set(folder)
 
     def start_image_generation(self):
-        if self.generating_images or self.processing:
+        if self.generating_images or self.processing or self.review_exporting:
             return
         prompt = self.image_prompt_text.get("1.0", tk.END).strip()
         if not prompt:
@@ -2679,6 +2703,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.stop_btn.configure(
                 text=t["btn_stopping"] if self.processing and self.stop_event.is_set() else t["btn_stop"]
             )
+        if hasattr(self, "queue_button"):
+            self.queue_button.configure(text=t["btn_queue"])
 
         self.log_card.update_title_and_subtitle(t["card_activity_log_title"], t["card_activity_log_sub"])
         
@@ -2938,15 +2964,51 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.log(f"[!] Cannot read folder: {ex}")
             return [] 
  
-    def start_processing_thread(self): 
-        if self.processing: 
-            return 
-        if not self.selected_folder.get() or not os.path.exists( 
-            self.selected_folder.get() 
-        ): 
-            self.log(f"[!] {self.t('msg_error_folder')}") 
-            return 
-        options = {
+    def open_queue_window(self):
+        if self.processing or self.generating_images or self.review_exporting:
+            if self.batch_queue is not None:
+                if self.queue_window is None or not self.queue_window.winfo_exists():
+                    self.queue_window = QueueWindow(self)
+                self.queue_window.show()
+            return
+        folder = Path(self.selected_folder.get()) if self.selected_folder.get() else None
+        if folder is None or not folder.is_dir():
+            self.log(f"[!] {self.t('msg_error_folder')}")
+            return
+        if self.queue_window is not None and self.queue_window.winfo_exists():
+            if not self.queue_window.discard():
+                return
+        try:
+            options = self.processing_options()
+            options["mode"] = "3" if self.current_mode == "3" else "2"
+            self.batch_queue = BatchQueue.open_gallery(folder, options, self.collect_image_files(folder),
+                                                       current=self.batch_queue)
+        except Exception as exc:
+            messagebox.showerror("Metadata", str(exc))
+            return
+        if self.queue_window is None or not self.queue_window.winfo_exists():
+            self.queue_window = QueueWindow(self)
+        else:
+            self.queue_window.reset_view()
+        self.queue_window.show()
+
+    def _previous_batch(self, folder):
+        """The batch whose hand-written metadata a new batch of ``folder`` should keep."""
+        try:
+            folder = Path(folder).resolve()
+            job = self.batch_queue
+            saved = job.path if job is not None and Path(job.data["folder"]).resolve() == folder else BatchQueue.latest(folder)
+            if saved:
+                previous = BatchQueue.load(saved)
+                previous.add_files(self.collect_image_files(folder))
+                previous.sync_folder_metadata()
+                return previous
+        except Exception as exc:
+            self.log(f"[!] Cannot read the previous batch: {exc}")
+            return None
+
+    def processing_options(self):
+        return {
             "mode": self.current_mode,
             "folder": self.selected_folder.get(),
             "language": self.language.get(),
@@ -2979,12 +3041,25 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "stability_api_key": self.stability_api_key.get(),
         }
 
+    def start_processing_thread(self, options=None):
+        if self.processing or self.generating_images or self.review_exporting:
+            return
+        if options is None:
+            if not self.selected_folder.get() or not os.path.exists(
+                self.selected_folder.get()
+            ):
+                self.log(f"[!] {self.t('msg_error_folder')}")
+                return
+            if self.queue_window is not None and self.queue_window.winfo_exists() and self.queue_window.dirty:
+                messagebox.showerror("Metadata", "Apply editor changes before starting. / Před spuštěním použijte změny v editoru.")
+                return
+            options = self.processing_options()
         required = []
-        if self.current_mode == "2" and options["metadata_mode"] == "Online":
+        if options["mode"] == "2" and options["metadata_mode"] == "Online":
             required.append(options["provider"])
-        if self.current_mode == "1" and options["upscale_mode"] == "Online":
+        if options["mode"] == "1" and options["upscale_mode"] == "Online":
             required.append("Stability AI")
-        if self.current_mode == "3":
+        if options["mode"] == "3":
             if not any((options["complete_create_enabled"], options["complete_upscale_enabled"], options["complete_metadata_enabled"])):
                 self.log("[!] Enable at least one Complete Process stage.")
                 return
@@ -3006,15 +3081,37 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.log(f"[!] Missing API key(s) in Settings: {', '.join(missing)}")
             return
 
-        self.processing = True 
+        try:
+            if options.get("_batch_path"):
+                job = BatchQueue.load(options["_batch_path"])
+                if job.data.get("creation") == "running":
+                    raise ValueError("Image creation was interrupted. Check the source folder before starting a new batch. / Tvorba obrázku byla přerušena. Před novou dávkou zkontrolujte zdrojovou složku.")
+            else:
+                files = self.collect_image_files(options["folder"])
+                creates_image = options["mode"] == "3" and options["complete_create_enabled"]
+                if not files and not creates_image:
+                    self.log(f"[!] {self.t('msg_no_images')}")
+                    return
+                job = None
+                if options["mode"] != "1":
+                    job = BatchQueue.create(options["folder"], options, files,
+                                            inherit=self._previous_batch(options["folder"]))
+                    options["_batch_path"] = str(job.path)
+            if job is not None:
+                self.batch_queue = job
+        except Exception as exc:
+            messagebox.showerror("Batch / Dávka", str(exc))
+            return
+
+        self.processing = True
         self.stop_event.clear()
-        self.set_status(self.t("status_processing"), ("#fdebd0", "#4a3b1e")) 
-        self.run_on_ui(lambda: self.start_btn.configure( 
-            state="disabled", text=self.t("btn_working"), fg_color="gray" 
-        )) 
+        self.set_status(self.t("status_processing"), ("#fdebd0", "#4a3b1e"))
+        self.run_on_ui(lambda: self.start_btn.configure(
+            state="disabled", text=self.t("btn_working"), fg_color="gray"
+        ))
         self.run_on_ui(lambda: self.stop_btn.configure(state="normal", text=self.t("btn_stop")))
-        threading.Thread(target=self.process_worker, args=(options,), daemon=True).start() 
- 
+        threading.Thread(target=self.process_worker, args=(options,), daemon=True).start()
+
     def _load_upscale_engines(self, options, upscale_model_choice):
         selected_engine = options["compute_engine"]
         target_device = "cpu"
@@ -3180,6 +3277,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 self.reset_ui(success=bool(success))
 
     def _process_worker(self, options):
+        batch = BatchQueue.load(options["_batch_path"]) if options.get("_batch_path") else None
+        if batch is not None:
+            self.batch_queue = batch
         mode = options["mode"]
         folder = options["folder"]
         language = options["language"]
@@ -3223,8 +3323,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         except ValueError: 
             multiplier_val = 2.0 
 
-        if use_create:
+        if use_create and (batch is None or batch.data["creation"] != "done"):
+            creation_finished = False
             try:
+                if batch is not None:
+                    batch.data["creation"] = "running"
+                    batch.save()
                 prompt = options["complete_create_prompt"]
                 create_mode = options["complete_create_mode"]
                 create_model = options["complete_create_model"]
@@ -3260,8 +3364,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     target = unique_output_path(folder, prompt)
                     image.save(target, "JPEG", quality=100, subsampling=0, dpi=(300, 300))
                     self.log(f"   [OK] Created: {target}")
+                creation_finished = True
+                if batch is not None:
+                    batch.add_files(self.collect_image_files(folder))
+                    batch.data["creation"] = "done"
+                    batch.save()
             except Exception as exc:
                 self.log(f"[!] Image creation failed: {exc}")
+                if batch is not None:
+                    # Registration/checkpoint failures must not regenerate a saved image.
+                    # The recovery UI can adopt existing images from a running batch.
+                    batch.data["creation"] = "running" if creation_finished else "pending"
+                    batch.save()
                 return
             finally:
                 if self.image_generator is not None:
@@ -3271,7 +3385,24 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.log(self.t("log_stopped").format(0))
             return
 
-        files = self.collect_image_files(folder) 
+        if batch is not None:
+            states = batch.states(options.get("_selected"), require_upscale=use_upscale)
+            for state in states:
+                if (use_upscale and not options.get("_regenerate") and state.get("metadata")
+                        and state["output"] is None and not state.get("_restore") and not state.get("blocked")):
+                    batch.update(state, done=False, status="pending")
+            if options.get("_regenerate"):
+                # Only this run treats the rows as unfinished. On disk they stay finished
+                # with their current metadata until new metadata really arrives, so a
+                # STOP or an API failure cannot drop them from the export.
+                for state in states:
+                    if state["done"] and not state.get("blocked"):
+                        state["_restore"] = state.get("status") or "review"
+                        state["done"] = False
+            files = [state["source"] for state in states]
+        else:
+            files = self.collect_image_files(folder)
+            states = [{"source": path, "output": None, "done": False} for path in files]
         total_files = len(files) 
         self.total_files = total_files * (2 if use_metadata else 1)
         if total_files == 0: 
@@ -3282,8 +3413,23 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
         # Every file keeps its own state so a retry never repeats finished work:
         # if the upscaled JPG was already saved, only the metadata step runs again.
-        states = [{"source": f_path, "output": None, "done": False} for f_path in files]
         metadata_records = []
+
+        def idle_status(state):
+            return state.get("_restore") or ("prepared" if state.get("output") else "pending")
+
+        def mark_failed(state, error):
+            # A row that is being regenerated keeps its previous result and only
+            # reports why the new attempt failed.
+            checkpoint(state, status=state.get("_restore") or "failed", error=str(error))
+
+        def checkpoint(state, **changes):
+            if batch is not None:
+                # Persist a completed step before allowing another AI request.
+                batch.update(state, **changes)
+            else:
+                state.update(changes)
+
 
         def update_batch_progress():
             completed_steps = sum(st["output"] is not None for st in states)
@@ -3293,9 +3439,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.set_progress(self.current_base_progress)
 
         def prepare_one(state, upsampler, face_enhancer):
-            if state["output"] is None:
-                state["output"] = self.gui_process_image_ai( 
-                    state["source"],
+            def prepare(source, target=None):
+                return self.gui_process_image_ai(
+                    source,
                     use_upscale,
                     upsampler,
                     face_enhancer,
@@ -3306,14 +3452,28 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         "api_key": options["stability_api_key"],
                         "model": upscale_model_choice,
                     } if use_upscale and upscale_mode == "Online" else None,
-                ) 
+                    output_path=target,
+                )
+            if batch is not None:
+                checkpoint(state, status="preparing", error="")
+                output = batch.prepare_output(state, prepare, upscale=use_upscale)
+                self.log(f"   [OK] Saved safely to: {output}")
+            else:
+                output = prepare(state["source"])
+            checkpoint(state, output=output, status="prepared", error="")
 
         def process_one(state):
-            if state["output"] is None or self.stop_event.is_set():
+            if state["done"] or state.get("blocked") or state["output"] is None or self.stop_event.is_set():
                 return
             current_file = state["output"]
 
+            if state.get("metadata") and not options.get("_regenerate"):
+                # Preparing this job's pixels keeps text already available in the gallery.
+                checkpoint(state, done=True, status="review", error="")
+                return
+
             if use_metadata: 
+                checkpoint(state, status="metadata", error="")
                 self.log(self.t("log_gen_tags").format(provider)) 
                 if metadata_mode == "Offline":
                     if self.offline_metadata_generator is None:
@@ -3332,16 +3492,22 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     raise RuntimeError("stopped")
                 if not raw_ai: 
                     raise RuntimeError(self.t("log_tags_invalid"))
-                record = self.gui_write_metadata(current_file, raw_ai)
+                if batch is not None:
+                    title, description, keywords = parse_metadata_response(raw_ai)
+                    metadata = clean_metadata(title, description, keywords)
+                    record = {"filename": str(current_file), **metadata}
+                    checkpoint(state, metadata=metadata, done=True, status="review", error="", manual=False)
+                else:
+                    record = self.gui_write_metadata(current_file, raw_ai)
                 if not record:
                     raise RuntimeError("Generated metadata could not be written")
                 metadata_records.append(record)
-            state["done"] = True
+            checkpoint(state, done=True, status="review" if use_metadata else "done", error="")
 
         def run_pass(pending, round_label=""):
             # Finish image preparation for the batch before loading a vision model.
             # This avoids both simultaneous models and reloading them per image.
-            to_prepare = [st for st in pending if st["output"] is None]
+            to_prepare = [st for st in pending if st["output"] is None and not st.get("blocked")]
             upsampler = face_enhancer = None
             try:
                 if to_prepare and not self.stop_event.is_set():
@@ -3362,14 +3528,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     try:
                         prepare_one(state, upsampler, face_enhancer)
                         if not use_metadata:
-                            state["done"] = True
+                            checkpoint(state, done=True, status="done", error="")
                     except Exception as exc:
+                        mark_failed(state, exc)
                         self.log(f"[!] Error processing file {state['source'].name}: {exc}")
             finally:
                 upsampler = face_enhancer = None
                 release_accelerator_memory()
 
             if not use_metadata:
+                for state in pending:
+                    if state.get("output") and not state["done"] and not state.get("blocked"):
+                        checkpoint(state, done=True, status="done", error="")
                 return
             for index, state in enumerate(pending):
                 if self.stop_event.is_set():
@@ -3382,17 +3552,21 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 try:
                     process_one(state)
                 except Exception as loop_ex:
-                    if not self.stop_event.is_set():
+                    if self.stop_event.is_set():
+                        # Stopped, not failed: the row simply waits for the next run.
+                        checkpoint(state, status=idle_status(state), error="")
+                    else:
+                        mark_failed(state, loop_ex)
                         self.log(f"[!] Error processing file {state['source'].name}: {loop_ex}")
                     release_accelerator_memory()
 
         try:
-            run_pass(states)
+            run_pass([state for state in states if not state["done"]])
 
             # Failed files are not skipped: they go back into a queue and are retried
             # after a pause, so a temporary API limit or network error does not lose them.
             for retry_round in range(1, FAILED_FILE_RETRY_ROUNDS + 1):
-                pending = [st for st in states if not st["done"]]
+                pending = [st for st in states if not st["done"] and not st.get("blocked")]
                 if not pending or self.stop_event.is_set():
                     break
                 self.log(self.t("log_retry_round").format(
@@ -3404,12 +3578,21 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             # Keep completed records available for CSV export and the final summary
             # even when a later retry cannot initialize its processing models.
             self.log(f"[!] Processing failed: {exc}")
+            for state in states:
+                if not state["done"]:
+                    mark_failed(state, exc)
 
         succeeded = sum(st["done"] for st in states)
         stopped = self.stop_event.is_set()
         not_done = [st for st in states if not st["done"]]
 
-        if metadata_records:
+        if batch is not None:
+            for state in states:
+                if not state["done"] and state.get("status") in {"preparing", "metadata"}:
+                    checkpoint(state, status=idle_status(state))
+            batch.save()
+            self.log("Review metadata in Images & metadata, then save JPG + CSV. / Zkontrolujte metadata v okně Obrázky a metadata a poté uložte JPG + CSV.")
+        if metadata_records and batch is None:
             try:
                 stamp = time.strftime("%Y%m%d-%H%M%S")
                 csv_dir = Path(metadata_records[0]["filename"]).parent
@@ -3440,7 +3623,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         
     def load_image_path(self, file_path):
         suffix = Path(file_path).suffix.lower()
-        if suffix in [".cr2", ".nef", ".arw", ".dng", ".orf", ".rw2", ".pef", ".raf", ".crw", ".erf", ".kdc", ".mrw", ".sr2", ".srf"]:
+        if suffix in RAW_EXTENSIONS:
             if rawpy is None:
                 raise RuntimeError("rawpy library is not installed. Run 'pip install rawpy' to support RAW files.")
             with rawpy.imread(str(file_path)) as raw:
@@ -3459,10 +3642,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         face_fix_weight=0.97,
         limit_file_size=True,
         online_upscale_options=None,
+        output_path=None,
     ):
         """Create a new JPG safely. The source image is never modified or deleted."""
-        new_jpg_path = safe_output_path(file_path)
-        temp_jpg_path = new_jpg_path.with_name(f".{new_jpg_path.stem}.tmp.jpg")
+        new_jpg_path = Path(output_path) if output_path is not None else safe_output_path(file_path)
+        if output_path is not None and new_jpg_path.exists():
+            raise FileExistsError(f"Output already exists: {new_jpg_path}")
 
         exif_data, iptc_data, xmp_data = None, None, None
         try:
@@ -3470,13 +3655,15 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         except (OSError, RuntimeError) as metadata_error:
             self.log(f"   [!] Original metadata could not be read: {metadata_error}")
 
+        with tempfile.NamedTemporaryFile(dir=new_jpg_path.parent, suffix=".tmp", delete=False) as stream:
+            temp_jpg_path = Path(stream.name)
         try:
             # Metadata-only mode preserves JPEG pixels exactly instead of recompressing them.
             if not use_upscale and file_path.suffix.lower() in {".jpg", ".jpeg"}:
                 shutil.copy2(file_path, temp_jpg_path)
             else:
                 with self.load_image_path(file_path) as img:
-                    img_rgb = img.convert("RGB")
+                    img_rgb = profiled_rgb(img, to_srgb=bool(online_upscale_options))
                     if use_upscale:
                         if online_upscale_options:
                             self.log(f"   [Online] Upscaling via Stability AI ({online_upscale_options['model']})...")
@@ -3554,25 +3741,26 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     else:
                         img_final = img_rgb
 
-                    img_final.save(temp_jpg_path, "JPEG", quality=100, subsampling=0)
+                    profile = img_final.info.get("icc_profile") or img_rgb.info.get("icc_profile")
+                    img_final.save(temp_jpg_path, "JPEG", quality=100, subsampling=0, icc_profile=profile)
 
-            if limit_file_size and temp_jpg_path.stat().st_size > 46 * 1024 * 1024:
-                max_size_bytes = 46 * 1024 * 1024
+            if limit_file_size and temp_jpg_path.stat().st_size > MAX_JPEG_BYTES:
                 self.log("   [!] Output exceeds 46 MB. Optimizing JPEG quality...")
                 with Image.open(temp_jpg_path) as oversized:
-                    compression_source = oversized.convert("RGB").copy()
+                    compression_source = profiled_rgb(oversized)
+                profile = compression_source.info.get("icc_profile")
                 optimized = False
                 for quality in range(99, 79, -1):
                     compression_source.save(
-                        temp_jpg_path, "JPEG", quality=quality, subsampling=0
+                        temp_jpg_path, "JPEG", quality=quality, subsampling=0, icc_profile=profile
                     )
-                    if temp_jpg_path.stat().st_size <= max_size_bytes:
+                    if temp_jpg_path.stat().st_size <= MAX_JPEG_BYTES:
                         optimized = True
                         break
                 if not optimized:
                     for quality in range(95, 79, -1):
-                        compression_source.save(temp_jpg_path, "JPEG", quality=quality)
-                        if temp_jpg_path.stat().st_size <= max_size_bytes:
+                        compression_source.save(temp_jpg_path, "JPEG", quality=quality, icc_profile=profile)
+                        if temp_jpg_path.stat().st_size <= MAX_JPEG_BYTES:
                             optimized = True
                             break
                 if not optimized:
@@ -3588,8 +3776,16 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             except (OSError, RuntimeError) as metadata_error:
                 self.log(f"   [!] Original metadata could not be copied: {metadata_error}")
 
-            os.replace(temp_jpg_path, new_jpg_path)
-            self.log(f"   [OK] Saved safely to: {new_jpg_path}")
+            while True:
+                try:
+                    publish_new_file(temp_jpg_path, new_jpg_path)
+                    break
+                except FileExistsError:
+                    if output_path is not None:
+                        raise
+                    new_jpg_path = safe_output_path(file_path)
+            if output_path is None:
+                self.log(f"   [OK] Saved safely to: {new_jpg_path}")
             return new_jpg_path
         except Exception as load_error:
             try:
@@ -3602,7 +3798,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
     def gui_analyze_image_core(self, image_path, provider, api_key, model): 
         try: 
             with Image.open(image_path) as img:
-                img_rgb = img.convert("RGB") 
+                img_rgb = profiled_rgb(ImageOps.exif_transpose(img), to_srgb=True)
                 img_rgb.thumbnail((1024, 1024)) 
                 buffer = io.BytesIO() 
                 img_rgb.save(buffer, format="JPEG", quality=85) 
@@ -3799,6 +3995,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 state="normal", text=self.t("btn_start_action"), fg_color=ACCENT_GREEN 
             ) 
             self.stop_btn.configure(state="disabled", text=self.t("btn_stop"))
+            if self.queue_window is not None and self.queue_window.winfo_exists():
+                self.queue_window.sync()
             if success: 
                 self.status_badge.configure(text=self.t("status_done"), fg_color=("#d5f5e3", "#1e4d33")) 
             elif self.current_mode in mode_status: 

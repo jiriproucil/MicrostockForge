@@ -8,6 +8,7 @@ import importlib
 import sys
 import time
 import types
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +37,9 @@ def install_inert_inference_imports():
 def main():
     install_inert_inference_imports()
     import customtkinter as ctk
-    from PIL import ImageGrab
+    from PIL import ImageGrab, Image
+    from batch_queue import BatchQueue, clean_metadata
+    from queue_ui import QueueWindow
     application = importlib.import_module("app")
 
     class DocumentationApp(application.FinalStockAIEnhancerApp):
@@ -47,7 +50,12 @@ def main():
             pass
 
     ctk.set_appearance_mode("Dark")
+    ctk.set_widget_scaling(1)
+    ctk.set_window_scaling(1)
     window = DocumentationApp()
+    dpi = window._get_window_scaling()
+    ctk.set_widget_scaling(1 / dpi)
+    ctk.set_window_scaling(1 / dpi)
     window.geometry("1600x1200+0+0")
     pages = [
         ("1", "1_upscale"), ("2", "2_metadata"),
@@ -83,6 +91,33 @@ def main():
                     if legacy_stem:
                         image.save(output / (legacy_stem + ".png"))
                 print(f"Captured {directory}/{stem}.png", flush=True)
+            with tempfile.TemporaryDirectory(prefix="microstockforge-demo-") as folder:
+                paths = []
+                for name, color in (("blue-background.jpg", "royalblue"), ("green-background.jpg", "seagreen")):
+                    path = Path(folder) / name
+                    Image.new("RGB", (640, 480), color).save(path)
+                    paths.append(path)
+                job = BatchQueue.create(folder, {}, paths)
+                for state in job.states():
+                    output = Path(folder) / "JPG" / state["source"].name
+                    output.parent.mkdir(exist_ok=True)
+                    output.write_bytes(state["source"].read_bytes())
+                    job.update(state, output=output, done=True, status="review",
+                               metadata=clean_metadata("Minimal color background", "Simple background with space for text.",
+                                                       "background, color, minimal, texture, design"))
+                window.batch_queue = job
+                queue = QueueWindow(window)
+                for _ in range(12):
+                    window.update()
+                    time.sleep(0.08)
+                queue.tree.selection_set(queue.tree.get_children()[0])
+                queue.select()
+                queue.lift()
+                window.update()
+                time.sleep(0.2)
+                x, y = queue.winfo_rootx(), queue.winfo_rooty()
+                ImageGrab.grab(bbox=(x, y, x + queue.winfo_width(), y + queue.winfo_height())).save(ROOT / "screenshot" / directory / "8_queue.png")
+                queue.destroy()
     finally:
         window.destroy()
 
