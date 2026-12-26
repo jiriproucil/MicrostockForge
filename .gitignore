@@ -1,0 +1,66 @@
+# ===============================
+# Python & Bytecode
+# ===============================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ===============================
+# Sensitive Configuration & API Keys
+# ===============================
+stock_ai_config.json
+
+# ===============================
+# Heavy ML / AI Model Weights (>100MB limit on GitHub)
+# ===============================
+*.pth
+*.pt
+*.bin
+*.onnx
+gfpgan/weights/*.pth
+
+# ===============================
+# Archives & Old Versions
+# ===============================
+Old/
+*.zip
+*.tar.gz
+*.rar
+
+# ===============================
+# Virtual Environments
+# ===============================
+venv/
+env/
+ENV/
+.env
+
+# ===============================
+# IDE & System Files
+# ===============================
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+/screenshot/

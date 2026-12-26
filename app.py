@@ -1,0 +1,2559 @@
+import os 
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+# --- macOS Compatibility Hotfixes ---
+import collections
+import collections.abc
+for type_name in ['Container', 'Iterable', 'Mapping', 'MutableMapping', 'Callable', 'Set']:
+    if not hasattr(collections, type_name):
+        setattr(collections, type_name, getattr(collections.abc, type_name))
+
+import sys
+try:
+    from torchvision.transforms import functional
+    sys.modules["torchvision.transforms.functional_tensor"] = functional
+except ImportError:
+    pass
+# ------------------------------------
+import time 
+import base64 
+import requests 
+import io 
+import re 
+import threading 
+import json 
+import sys 
+from pathlib import Path 
+import tkinter as tk 
+from tkinter import filedialog, ttk, messagebox 
+import customtkinter as ctk 
+ 
+import numpy as np 
+import torch 
+import pyexiv2 
+from PIL import Image 
+from realesrgan import RealESRGANer 
+from basicsr.archs.rrdbnet_arch import RRDBNet 
+from basicsr.archs.srvgg_arch import SRVGGNetCompact 
+from gfpgan import GFPGANer 
+from queue import Empty, Queue 
+ 
+try:
+    import rawpy
+except ImportError:
+    rawpy = None
+
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+except ImportError:
+    pass
+ 
+ctk.set_appearance_mode("System")
+ctk.set_default_color_theme("blue")
+
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = APP_DIR / "stock_ai_config.json"
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp",
+    ".heic", ".heif",
+    ".cr2", ".nef", ".arw", ".dng", ".orf", ".rw2", ".pef", ".raf", ".crw", ".erf", ".kdc", ".mrw", ".sr2", ".srf"
+}
+ACCENT_COLOR = "#2563eb"
+ACCENT_HOVER = "#1d4ed8"
+ACCENT_GREEN = "#10b981"
+ACCENT_GREEN_HOVER = "#059669"
+ACCENT_BLUE = "#3b82f6"
+ACCENT_BLUE_HOVER = "#2563eb"
+SIDEBAR_BG = ("#f1f5f9", "#0f172a")
+CARD_BG = ("#ffffff", "#1e293b")
+CARD_BORDER = ("#e2e8f0", "#334155")
+APP_VERSION = "0.9 Beta" 
+APP_AUTHOR = "jiriproucil <j.proucil@gmail.com>"
+
+TRANSLATIONS = {
+    "English": {
+        "window_title": "MicrostockForge - Automation Tool",
+        "sidebar_title": "MicrostockForge",
+        "sidebar_subtitle": "Stock Automation Suite",
+        "menu_upscale": " ⚡ UPSCALE",
+        "menu_metadata": " 📝 METADATA",
+        "menu_complete": " 🚀 COMPLETE PROCESS",
+        "menu_trends": " 📈 MARKET TRENDS",
+        "menu_settings": " ⚙️ SETTINGS",
+        "menu_about": " ℹ️ ABOUT",
+        
+        "status_ready": "Ready",
+        "status_processing": "Processing...",
+        
+        "mode_upscale_only": "MODE: Upscale Only + Face Fix",
+        "mode_metadata_only": "MODE: Generate & Write MetaData Only",
+        "mode_complete": "MODE: Complete Process (Upscale + MetaData)",
+        
+        "card_data_source_title": "Data Source",
+        "card_data_source_sub": "Folder with JPG, PNG, WEBP and other supported images",
+        "btn_browse": "Browse...",
+        "placeholder_select_folder": "Select image folder...",
+        
+        "card_upscale_settings_title": "Upscale Settings",
+        "card_upscale_settings_sub": "GPU engine, model and face restoration strength",
+        
+        "lbl_compute_engine": "COMPUTE ENGINE",
+        "lbl_upscale_model": "UPSCALE MODEL",
+        "lbl_upscale_multiplier": "UPSCALE MULTIPLIER",
+        "lbl_tile_size": "TILE SIZE (VRAM)",
+        "lbl_face_fix": "FACE FIX STRENGTH",
+        "lbl_limit_file_size": "LIMIT FILE SIZE TO 46MB",
+        
+        "btn_start_action": "START ACTION",
+        "btn_working": "Working on tasks...",
+        
+        "card_activity_log_title": "Activity Log",
+        "card_activity_log_sub": "Processing output and API messages",
+        "btn_clear_log": "Clear log",
+        
+        "settings_title": "AI Tools Configuration",
+        "card_provider_settings_title": "Provider Settings",
+        "lbl_platform": "PLATFORM",
+        "lbl_api_key": "API KEY",
+        "placeholder_api_key": "Enter secret API key...",
+        "placeholder_multiplier": "e.g. 2 or 2.5",
+        
+        "card_model_config_title": "Model Configuration",
+        "lbl_model": "MODEL",
+        "lbl_custom_model": "MANUAL MODEL ENTRY (ADVANCED):",
+        "placeholder_custom_model": "Enter exact identifier (e.g. gemini-3.1-flash-lite-preview)",
+        
+        "card_app_settings_title": "App Settings",
+        "lbl_language": "INTERFACE LANGUAGE",
+        
+        "trends_title": "Market Trends",
+        "card_scanner_controls_title": "Scanner Controls",
+        "btn_scan_market": "SCAN MARKET",
+        "btn_export_trends": "EXPORT TO TEXT FILE",
+        "card_trends_data_title": "Trending Keywords Data",
+        "tree_col_platform": "Stock Agency",
+        "tree_col_phrase": "Keyword / Phrase (What to shoot)",
+        "trends_empty_hint": "No trend data yet - click SCAN MARKET to fetch keywords.",
+        
+        "status_upscale": "Upscale mode",
+        "status_metadata": "Metadata mode",
+        "status_complete": "Complete mode",
+        "status_trends": "Trends scanner",
+        "status_settings": "Settings",
+        "status_about": "About",
+        
+        "msg_error_folder": "Error: Enter or select a valid folder.",
+        "msg_error_apikey": "Error: API key missing in SETTINGS section.",
+        "msg_error_custom_model": "Error: You selected custom model, but the field is empty!",
+        "msg_success_process": "All files successfully processed!",
+        "msg_trends_success": "Success",
+        "msg_trends_saved": "Keywords successfully saved to:\n",
+        "msg_trends_error_save": "Failed to save keywords: ",
+        "msg_trends_start": "Starting keyword analysis on Shutterstock...",
+        "msg_trends_done": "Done",
+        "msg_trends_api_error": "API Key is required to summarize trends.",
+        "msg_trends_empty": "No items found to analyze.",
+        
+        "log_engines_start": ">> Starting AI engines on unit: ",
+        "log_engines_ready": "[OK] AI engines ({}) ready.",
+        "log_engines_failed": "[!] Engine start failed for {}: {}",
+        "log_found_images": ">> Found {} image(s) to process.",
+        "log_file_start": "File: ",
+        "log_gen_tags": "   [AI] Generating tags via {}...",
+        "log_tags_invalid": "   [!] Network API did not return valid data.",
+        
+        "opt_compute_engine": ["Auto", "CUDA (Nvidia GPU)", "CPU", "MPS (Apple)", "NPU / AMD (DirectML)"],
+        "opt_tile_size": ["Small memory (Tile 128)", "Medium Memory (Tile 256)", "Large memory (Tile 512)"],
+        
+        "about_title": "Help & About",
+        "card_models_title": "AI Models for Image Upscaling (Upscale)",
+        "card_models_sub": "Description and recommended usage of integrated AI models",
+        
+        "card_settings_title": "Settings & Parameters Description",
+        "card_settings_sub": "How to correctly configure the application for best results",
+        
+        "card_app_title": "About Application",
+        "card_app_sub": "Version and system information",
+        
+        "about_models_desc": (
+            "• RealESRGAN_x4plus (General):\n"
+            "  Suitable for standard and real-world photographs. Provides high sharpness and detail. However, it may "
+            "sometimes generate subtle patterns or artifacts on flat, uniform areas (e.g. sky).\n\n"
+            "• RealESRGAN_x2plus (Native 2x):\n"
+            "  Specifically trained for 2x upscaling. If you do not require 4x upscaling, this model is the ideal choice. "
+            "It is significantly faster, consumes far less GPU memory (VRAM), and the resulting image does not suffer "
+            "from artifacts caused by downsampling from 4x.\n\n"
+            "• RealESRNet_x4plus (Smooth / Artifact-free):\n"
+            "  An alternative model to x4plus. Unlike the GAN version, it does not generate artificial textures and "
+            "prevents typical 'painted' patterns. Good for portraits, smooth surfaces, or product shots.\n\n"
+            "• realesr-general-wdn-x4v3 (Denoise & Clean):\n"
+            "  General model supplemented with a noise reduction module (Wide Denoise). Removes JPEG compression "
+            "artifacts and grain. This is the best choice for cleaning up photos before submitting to stock agencies.\n\n"
+            "• realesr-general-x4v3 (Fast General):\n"
+            "  Very fast and lightweight general model. Offers a good balance of speed and quality for standard, "
+            "less demanding images.\n\n"
+            "• RealESRGAN_x4plus_anime_6B (Illustrations):\n"
+            "  Optimized exclusively for drawings, anime, vector graphics, logos, and flat illustrations."
+        ),
+        "about_settings_desc": (
+            "• Compute Engine (Hardware unit):\n"
+            "  - CUDA (Nvidia GPU): Fastest choice for computers with dedicated Nvidia graphics cards.\n"
+            "  - CPU: Calculations run on the processor. This option is very slow.\n"
+            "  - MPS (Apple): Hardware acceleration for Apple Mac computers (M1/M2/M3).\n"
+            "  - NPU / AMD (DirectML): Support for AMD graphics cards and dedicated NPU units (requires torch-directml).\n"
+            "  - Auto: Automatically selects the fastest available computing unit on your system.\n\n"
+            "• Face Fix Strength (Face restoration intensity):\n"
+            "  Uses GFPGAN v1.4 model to detect and restore blurry or low-quality faces in the image. "
+            "The value determines the blend ratio of the restored face with the original image. The default value of 0.97 "
+            "ensures natural-looking retouching while preserving the original identity of the face.\n\n"
+            "• Tile Size (VRAM partitioning):\n"
+            "  Splits the processed image into smaller pieces (tiles), which saves graphics card memory (VRAM). "
+            "If the program crashes with an Out of Memory error during upscaling, lower the tile size to "
+            "Small memory (Tile 128).\n\n"
+            "• AI Tagging & Metadata:\n"
+            "  The program analyzes the resulting images using advanced visual AI models (Google Gemini or OpenAI). "
+            "It then automatically generates and writes keywords, titles, and descriptions directly into the file "
+            "(supporting EXIF, IPTC, and XMP standard fields)."
+        ),
+        "card_formats_title": "Supported Formats & Storage",
+        "card_formats_sub": "Information about supported input files and output storage structure",
+        "about_formats_desc": (
+            "• Supported Input Formats:\n"
+            "  - RAW Photos: .cr2, .nef, .arw, .dng, .orf, .rw2, .pef, .raf, .crw, .erf, .kdc, .mrw, .sr2, .srf\n"
+            "  - HEIF/HEIC: Apple HEIC and standard HEIF (.heic, .heif)\n"
+            "  - Standard: JPG, JPEG, PNG, WebP, TIFF (.tif, .tiff), BMP (.bmp)\n\n"
+            "• Output Format & Quality:\n"
+            "  - The output is always a JPEG image saved with maximum quality (quality=100, subsampling=0) "
+            "to prevent loss of detail or color depth.\n\n"
+            "• Target Directory & File Replacement:\n"
+            "  - Dedicated Subfolder: All processed JPEGs are saved in a subfolder named 'JPG' inside "
+            "the selected source folder, keeping raw negatives and metadata outputs cleanly organized.\n"
+            "  - Preservation (RAW, HEIF, TIFF): Original master files in these formats are always preserved and "
+            "never deleted from the source folder.\n"
+            "  - Replacement (JPG, PNG, WebP, BMP): The original files of these formats are deleted "
+            "from the source folder after being successfully processed and written to the 'JPG' subfolder."
+        ),
+        
+        "about_app_name": "Name",
+        "about_app_version": "Version",
+        "about_app_author": "Author",
+        "about_app_face": "Face Restoration Model",
+        "about_app_meta": "Metadata Engine",
+        "about_app_env": "Runtime Environment"
+    },
+    "Čeština": {
+        "window_title": "MicrostockForge - Automatizační nástroj",
+        "sidebar_title": "MicrostockForge",
+        "sidebar_subtitle": "Automatizační sada pro fotobanky",
+        "menu_upscale": " ⚡ ZVĚTŠENÍ",
+        "menu_metadata": " 📝 METADATA",
+        "menu_complete": " 🚀 KOMPLETNÍ PROCES",
+        "menu_trends": " 📈 TRENDY NA TRHU",
+        "menu_settings": " ⚙️ NASTAVENÍ",
+        "menu_about": " ℹ️ O PROGRAMU",
+        
+        "status_ready": "Připraven",
+        "status_processing": "Zpracovávám...",
+        
+        "mode_upscale_only": "REŽIM: Pouze zvětšení + retuš obličejů",
+        "mode_metadata_only": "REŽIM: Pouze generování a zápis metadat",
+        "mode_complete": "REŽIM: Kompletní proces (Zvětšení + Metadata)",
+        
+        "card_data_source_title": "Zdroj dat",
+        "card_data_source_sub": "Složka s obrázky ve formátu JPG, PNG, WEBP a dalšími podporovanými",
+        "btn_browse": "Procházet...",
+        "placeholder_select_folder": "Vyberte složku s obrázky...",
+        
+        "card_upscale_settings_title": "Nastavení zvětšení",
+        "card_upscale_settings_sub": "Hardwarový engine, model a síla retuše obličejů",
+        
+        "lbl_compute_engine": "VÝPOČETNÍ JEDNOTKA",
+        "lbl_upscale_model": "MODEL ZVĚTŠENÍ",
+        "lbl_upscale_multiplier": "NÁSOBEK ZVĚTŠENÍ",
+        "lbl_tile_size": "VELIKOST DLAŽDICE (VRAM)",
+        "lbl_face_fix": "SÍLA RETUŠE OBLIČEJŮ",
+        "lbl_limit_file_size": "OMEZIT VELIKOST SOUBORU NA 46MB",
+        
+        "btn_start_action": "SPUSTIT AKCI",
+        "btn_working": "Zpracovávám úlohy...",
+        
+        "card_activity_log_title": "Provozní deník",
+        "card_activity_log_sub": "Výstupy zpracování a zprávy z API",
+        "btn_clear_log": "Vymazat deník",
+        
+        "settings_title": "Konfigurace nástrojů AI",
+        "card_provider_settings_title": "Nastavení poskytovatele",
+        "lbl_platform": "PLATFORMA",
+        "lbl_api_key": "API KLÍČ",
+        "placeholder_api_key": "Zadejte tajný API klíč...",
+        "placeholder_multiplier": "např. 2 nebo 2.5",
+        
+        "card_model_config_title": "Konfigurace modelu",
+        "lbl_model": "MODEL",
+        "lbl_custom_model": "RUČNÍ ZADÁNÍ MODELU (POKROČILÉ):",
+        "placeholder_custom_model": "Zadejte přesný identifikátor (např. gemini-3.1-flash-lite-preview)",
+        
+        "card_app_settings_title": "Nastavení aplikace",
+        "lbl_language": "JAZYK ROZHRANÍ",
+        
+        "trends_title": "Trendy na trhu",
+        "card_scanner_controls_title": "Ovládání skeneru",
+        "btn_scan_market": "SKENOVAT TRH",
+        "btn_export_trends": "EXPORT DO TEXTOVÉHO SOUBORU",
+        "card_trends_data_title": "Data populárních klíčových slov",
+        "tree_col_platform": "Fotobanka",
+        "tree_col_phrase": "Klíčové slovo / Téma (Co fotit)",
+        "trends_empty_hint": "Dosud žádná data o trendech - klikněte na SKENOVAT TRH pro načtení.",
+        
+        "status_upscale": "Režim zvětšení",
+        "status_metadata": "Režim metadat",
+        "status_complete": "Kompletní režim",
+        "status_trends": "Skener trendů",
+        "status_settings": "Nastavení",
+        "status_about": "O programu",
+        
+        "msg_error_folder": "Chyba: Zadejte nebo vyberte platnou složku.",
+        "msg_error_apikey": "Chyba: V sekci NASTAVENÍ chybí API klíč.",
+        "msg_error_custom_model": "Chyba: Vybrali jste vlastní model, ale pole je prázdné!",
+        "msg_success_process": "Všechny soubory byly úspěšně zpracovány!",
+        "msg_trends_success": "Úspěch",
+        "msg_trends_saved": "Klíčová slova byla úspěšně uložena do:\n",
+        "msg_trends_error_save": "Nepodařilo se uložit klíčová slova: ",
+        "msg_trends_start": "Spouštím analýzu klíčových slov na Shutterstock...",
+        "msg_trends_done": "Hotovo",
+        "msg_trends_api_error": "Pro shrnutí trendů je vyžadován API klíč.",
+        "msg_trends_empty": "Nebyly nalezeny žádné položky k analýze.",
+        
+        "log_engines_start": ">> Spouštím AI moduly na jednotce: ",
+        "log_engines_ready": "[OK] AI moduly ({}) připraveny.",
+        "log_engines_failed": "[!] Spuštění modulu pro {} selhalo: {}",
+        "log_found_images": ">> Nalezeno {} obrázků ke zpracování.",
+        "log_file_start": "Soubor: ",
+        "log_gen_tags": "   [AI] Generování štítků přes {}...",
+        "log_tags_invalid": "   [!] Síťové API nevrátilo platná data.",
+        
+        "opt_compute_engine": ["Automaticky", "CUDA (Nvidia GPU)", "CPU", "MPS (Apple)", "NPU / AMD (DirectML)"],
+        "opt_tile_size": ["Malá paměť (Dlaždice 128)", "Střední paměť (Dlaždice 256)", "Velká paměť (Dlaždice 512)"],
+        
+        "about_title": "Nápověda a informace",
+        "card_models_title": "AI modely pro zvětšení obrázků (Upscale)",
+        "card_models_sub": "Popis a doporučené použití integrovaných AI modelů",
+        
+        "card_settings_title": "Popis nastavení a parametrů",
+        "card_settings_sub": "Jak správně nakonfigurovat aplikaci pro nejlepší výsledky",
+        
+        "card_app_title": "O aplikaci",
+        "card_app_sub": "Informace o verzi a systému",
+        
+        "about_models_desc": (
+            "• RealESRGAN_x4plus (Obecný):\n"
+            "  Vhodný pro běžné a reálné fotografie. Poskytuje vysokou ostrost a detaily. Na plochých a jednolitých "
+            "oblastech (např. obloha) však může někdy vytvářet jemné vzory nebo artefakty.\n\n"
+            "• RealESRGAN_x2plus (Nativní 2x):\n"
+            "  Speciálně trénovaný pro dvojnásobné zvětšení. Pokud nepotřebujete 4x zvětšení, je tento model ideální volbou. "
+            "Je výrazně rychlejší, spotřebovává mnohem méně paměti grafické karty (VRAM) a výsledný obrázek netrpí "
+            "artefakty způsobenými následným zmenšováním z 4x.\n\n"
+            "• RealESRNet_x4plus (Hladký / Bez artefaktů):\n"
+            "  Alternativní model k x4plus. Na rozdíl od GAN verze negeneruje umělé textury a předchází typickým "
+            "\"kresleným\" vzorům. Vhodný pro portréty, hladké povrchy nebo produktové fotografie.\n\n"
+            "• realesr-general-wdn-x4v3 (Redukce šumu a vyčištění):\n"
+            "  Obecný model doplněný o modul pro redukci šumu (Wide Denoise). Odstraňuje artefakty JPEG komprese a zrno. "
+            "Nejlepší volba pro vyčištění fotek před odesláním do fotobank.\n\n"
+            "• realesr-general-x4v3 (Rychlý obecný):\n"
+            "  Velmi rychlý a lehký obecný model. Nabízí dobrý poměr rychlosti a kvality pro standardní, méně náročné snímky.\n\n"
+            "• RealESRGAN_x4plus_anime_6B (Ilustrace):\n"
+            "  Optimalizován výhradně pro kresby, anime, vektorovou grafiku, loga a ploché ilustrace."
+        ),
+        "about_settings_desc": (
+            "• Výpočetní jednotka (Hardware unit):\n"
+            "  - CUDA (Nvidia GPU): Nejrychlejší volba pro počítače s dedikovanou grafickou kartou Nvidia.\n"
+            "  - CPU: Výpočty probíhají na procesoru. Tato možnost je velmi pomalá.\n"
+            "  - MPS (Apple): Hardwarová akcelerace pro počítače Apple Mac (M1/M2/M3).\n"
+            "  - NPU / AMD (DirectML): Podpora pro grafické karty AMD a dedikované NPU jednotky (vyžaduje torch-directml).\n"
+            "  - Automaticky: Automaticky vybere nejrychlejší dostupnou jednotku ve vašem systému.\n\n"
+            "• Síla retuše obličejů (Face Fix Strength):\n"
+            "  Využívá model GFPGAN v1.4 k detekci a obnově rozmazaných nebo nekvalitních obličejů na snímku. "
+            "Hodnota určuje poměr mísení obnoveného obličeje s původním obrázkem. Výchozí hodnota 0.97 zajišťuje "
+            "přirozeně vypadající retuš při zachování původní identity obličeje.\n\n"
+            "• Velikost dlaždice (Tile Size):\n"
+            "  Rozděluje zpracovávaný obrázek na menší části (dlaždice), což šetří paměť grafické karty (VRAM). "
+            "Pokud program během zvětšování spadne s chybou nedostatku paměti (Out of Memory), snižte velikost dlaždice na "
+            "Malá paměť (Dlaždice 128).\n\n"
+            "• AI popisování a metadata:\n"
+            "  Program analyzuje výsledné snímky pomocí pokročilých vizuálních AI modelů (Google Gemini nebo OpenAI). "
+            "Následně automaticky vygeneruje a zapíše klíčová slova, název a popis přímo do souboru "
+            "(podporuje standardní pole EXIF, IPTC a XMP)."
+        ),
+        "card_formats_title": "Podporované formáty a ukládání",
+        "card_formats_sub": "Informace o podporovaných vstupních souborech a způsobu jejich ukládání",
+        "about_formats_desc": (
+            "• Podporované vstupní formáty:\n"
+            "  - RAW fotografie: .cr2, .nef, .arw, .dng, .orf, .rw2, .pef, .raf, .crw, .erf, .kdc, .mrw, .sr2, .srf\n"
+            "  - HEIF/HEIC: Apple HEIC a standardní HEIF (.heic, .heif)\n"
+            "  - Standardní: JPG, JPEG, PNG, WebP, TIFF (.tif, .tiff), BMP (.bmp)\n\n"
+            "• Výstupní formát a kvalita:\n"
+            "  - Výstupem je vždy soubor typu JPEG uložený v maximální možné kvalitě (quality=100, subsampling=0), "
+            "čímž se předchází jakékoli ztrátě detailů nebo barevné hloubky.\n\n"
+            "• Cílový adresář a nahrazování souborů:\n"
+            "  - Podsložka JPG: Všechny zpracované JPEG soubory se ukládají do podsložky s názvem 'JPG' uvnitř "
+            "vybrané zdrojové složky, což udržuje originální soubory a výstupy přehledně oddělené.\n"
+            "  - Zachování (RAW, HEIF, TIFF): Původní soubory těchto profesionálních formátů jsou vždy zachovány "
+            "a nikdy se ze zdrojové složky nemažou.\n"
+            "  - Nahrazení (JPG, PNG, WebP, BMP): Původní soubory těchto běžných formátů jsou po úspěšném zpracování "
+            "a zápisu do podsložky 'JPG' ze zdrojové složky odstraněny (nahrazeny novým JPG v podsložce)."
+        ),
+        
+        "about_app_name": "Název",
+        "about_app_version": "Verze",
+        "about_app_author": "Autor",
+        "about_app_face": "Model pro retuš obličejů",
+        "about_app_meta": "Metadata engine",
+        "about_app_env": "Běhové prostředí"
+    }
+}
+
+ENGINE_MAP = {
+    "English": {
+        "Auto": "Auto",
+        "CUDA (Nvidia GPU)": "CUDA (Nvidia GPU)",
+        "CPU": "CPU",
+        "MPS (Apple)": "MPS (Apple)",
+        "NPU / AMD (DirectML)": "NPU / AMD (DirectML)"
+    },
+    "Čeština": {
+        "Auto": "Automaticky",
+        "CUDA (Nvidia GPU)": "CUDA (Nvidia GPU)",
+        "CPU": "CPU",
+        "MPS (Apple)": "MPS (Apple)",
+        "NPU / AMD (DirectML)": "NPU / AMD (DirectML)"
+    }
+}
+
+TILE_MAP = {
+    "English": {
+        "128": "Small memory (Tile 128)",
+        "256": "Medium Memory (Tile 256)",
+        "512": "Large memory (Tile 512)"
+    },
+    "Čeština": {
+        "128": "Malá paměť (Dlaždice 128)",
+        "256": "Střední paměť (Dlaždice 256)",
+        "512": "Velká paměť (Dlaždice 512)"
+    }
+} 
+ 
+ 
+class CardFrame(ctk.CTkFrame):
+    def __init__(self, master, title=None, subtitle=None, **kwargs):
+        kwargs.pop("height", None)
+        super().__init__(
+            master,
+            fg_color=CARD_BG,
+            corner_radius=14,
+            border_width=1,
+            border_color=CARD_BORDER,
+            **kwargs,
+        )
+        self.title_lbl = None
+        self.subtitle_lbl = None
+        if title:
+            header = ctk.CTkFrame(self, fg_color="transparent")
+            header.pack(fill="x", padx=18, pady=(16, 0))
+            self.title_lbl = ctk.CTkLabel(
+                header,
+                text=title,
+                font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+                text_color=("gray15", "gray90"),
+            )
+            self.title_lbl.pack(anchor="w")
+            if subtitle:
+                self.subtitle_lbl = ctk.CTkLabel(
+                    header,
+                    text=subtitle,
+                    font=ctk.CTkFont(family="Segoe UI", size=11),
+                    text_color=("gray45", "gray55"),
+                )
+                self.subtitle_lbl.pack(anchor="w", pady=(2, 0))
+
+        self.content = ctk.CTkFrame(self, fg_color="transparent")
+        self.content.pack(fill="both", expand=True, padx=18, pady=(10, 16))
+
+    def update_title_and_subtitle(self, title, subtitle=None):
+        if self.title_lbl:
+            self.title_lbl.configure(text=title)
+        if self.subtitle_lbl:
+            if subtitle:
+                self.subtitle_lbl.configure(text=subtitle)
+                self.subtitle_lbl.pack(anchor="w", pady=(2, 0))
+            else:
+                self.subtitle_lbl.pack_forget()
+        elif subtitle and self.title_lbl:
+            # Create subtitle if it didn't exist
+            header = self.title_lbl.master
+            self.subtitle_lbl = ctk.CTkLabel(
+                header,
+                text=subtitle,
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                text_color=("gray45", "gray55"),
+            )
+            self.subtitle_lbl.pack(anchor="w", pady=(2, 0))
+
+
+
+class CustomStdout: 
+    def __init__(self, callback): 
+        self.callback = callback 
+ 
+    def write(self, string): 
+        if string.strip(): 
+            self.callback(string.strip()) 
+ 
+    def flush(self): 
+        pass 
+ 
+ 
+class FinalStockAIEnhancerApp(ctk.CTk): 
+    def __init__(self): 
+        super().__init__() 
+ 
+        self.title("MicrostockForge – Automation Engine")
+        self.geometry("1120x920")
+        self.minsize(900, 620)
+        self.update_idletasks()
+        x = (self.winfo_screenwidth() - 1120) // 2
+        y = (self.winfo_screenheight() - 920) // 2
+        self.geometry(f"1120x920+{max(x, 0)}+{max(y, 0)}") 
+ 
+        self.selected_folder = ctk.StringVar(value="")
+        self.selected_folder.trace_add("write", self.save_config)
+
+        self.api_key = ctk.StringVar(value="")
+        self.api_key.trace_add("write", self.save_config) 
+ 
+        self.ai_provider = ctk.StringVar(value="Google Gemini") 
+        self.model_name = ctk.StringVar(value="gemini-3.1-flash-lite-preview") 
+ 
+        self.custom_model_name = ctk.StringVar(value="") 
+        self.custom_model_name.trace_add("write", self.save_config) 
+ 
+        self.compute_engine = ctk.StringVar(value="Auto") 
+        self.compute_engine.trace_add("write", self.save_config) 
+ 
+        self.upscale_model = ctk.StringVar(value="RealESRGAN_x4plus") 
+        self.upscale_model.trace_add("write", self.save_config) 
+ 
+        self.upscale_multiplier = ctk.StringVar(value="2") 
+        self.upscale_multiplier.trace_add("write", self.save_config) 
+ 
+        self.tile_size = ctk.StringVar(value="Medium Memory (Tile 256)") 
+        self.tile_size.trace_add("write", self.save_config) 
+ 
+        self.face_fix_weight = ctk.DoubleVar(value=0.97) 
+        self.face_fix_weight.trace_add("write", self.save_config) 
+        
+        self.limit_file_size = ctk.BooleanVar(value=True)
+        self.limit_file_size.trace_add("write", self.save_config) 
+ 
+        self.processing = False 
+        self.running_trends = False 
+        self.current_mode = "3" 
+        self.current_base_progress = 0.0 
+        self.total_files = 1 
+        self.ui_queue = Queue() 
+        self.after(50, self._process_ui_queue) 
+ 
+        self.language = ctk.StringVar(value="English")
+        self.load_config() 
+ 
+        self.grid_columnconfigure(0, weight=0)
+        self.grid_columnconfigure(1, weight=1) 
+        self.grid_rowconfigure(0, weight=1) 
+ 
+        self.sidebar_frame = ctk.CTkFrame(self, width=250, corner_radius=0, fg_color=SIDEBAR_BG)
+        self.sidebar_frame.grid(row=0, column=0, sticky="ns")
+        self.sidebar_frame.grid_propagate(False)
+        self.sidebar_frame.grid_columnconfigure(0, weight=1)
+        self.sidebar_frame.grid_rowconfigure(10, weight=1)  # spacer between nav and version 
+        logo_path = APP_DIR / "Logo" / "Logo MicrostockForge.png"
+        has_logo = False
+        if logo_path.exists():
+            try:
+                pil_img = Image.open(logo_path)
+                self.logo_image = ctk.CTkImage(
+                    light_image=pil_img,
+                    dark_image=pil_img,
+                    size=(220, 73)
+                )
+                self.logo_label = ctk.CTkLabel(
+                    self.sidebar_frame,
+                    image=self.logo_image,
+                    text=""
+                )
+                self.logo_label.grid(row=0, column=0, padx=15, pady=(20, 8), sticky="n")
+                has_logo = True
+            except Exception:
+                pass
+
+        if not has_logo:
+            self.logo_label = ctk.CTkLabel( 
+                self.sidebar_frame, 
+                text="MicrostockForge", 
+                font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold"), 
+                text_color=ACCENT_COLOR,
+            ) 
+            self.logo_label.grid(row=0, column=0, padx=20, pady=(28, 0), sticky="w") 
+ 
+        self.logo_subtitle = ctk.CTkLabel( 
+            self.sidebar_frame, 
+            text="Stock Automation Suite", 
+            font=ctk.CTkFont(family="Segoe UI", size=11), 
+            text_color=("gray45", "gray55"),
+        ) 
+        if has_logo:
+            self.logo_subtitle.grid(row=1, column=0, padx=20, pady=(2, 12), sticky="n")
+        else:
+            self.logo_subtitle.grid(row=1, column=0, padx=20, pady=(2, 16), sticky="w")
+
+        ctk.CTkFrame(self.sidebar_frame, height=1, fg_color=CARD_BORDER).grid(
+            row=2, column=0, sticky="ew", padx=16, pady=(0, 8)
+        )
+
+        self.btn_zveitsit = ctk.CTkButton( 
+            self.sidebar_frame, 
+            text=" ⚡ UPSCALE", 
+            fg_color="transparent", 
+            text_color=("gray20", "gray80"), 
+            hover_color=("gray80", "gray20"), 
+            anchor="w",
+            height=40,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            command=lambda: self.select_page("1"), 
+        ) 
+        self.btn_zveitsit.grid(row=3, column=0, padx=12, pady=4, sticky="ew")
+
+        self.btn_metadata = ctk.CTkButton( 
+            self.sidebar_frame, 
+            text=" 📝 METADATA", 
+            fg_color="transparent", 
+            text_color=("gray20", "gray80"), 
+            hover_color=("gray80", "gray20"), 
+            anchor="w", 
+            height=40,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            command=lambda: self.select_page("2"), 
+        ) 
+        self.btn_metadata.grid(row=4, column=0, padx=12, pady=4, sticky="ew")
+
+        self.btn_komplet = ctk.CTkButton( 
+            self.sidebar_frame, 
+            text=" 🚀 COMPLETE", 
+            fg_color="transparent", 
+            text_color=("gray20", "gray80"), 
+            hover_color=("gray80", "gray20"), 
+            anchor="w", 
+            height=40,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            command=lambda: self.select_page("3"), 
+        ) 
+        self.btn_komplet.grid(row=5, column=0, padx=12, pady=4, sticky="ew")
+
+        self.btn_photo_trends = ctk.CTkButton( 
+            self.sidebar_frame, 
+            text=" 📈 STOCK TRENDS", 
+            fg_color="transparent", 
+            text_color=("gray20", "gray80"), 
+            hover_color=("gray80", "gray20"), 
+            anchor="w", 
+            height=40,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            command=lambda: self.select_page("photo_trends"), 
+        ) 
+        self.btn_photo_trends.grid(row=6, column=0, padx=12, pady=4, sticky="ew")
+
+        ctk.CTkFrame(self.sidebar_frame, height=1, fg_color=CARD_BORDER).grid(
+            row=7, column=0, sticky="ew", padx=16, pady=12
+        )
+
+        self.btn_nastaveni = ctk.CTkButton(
+            self.sidebar_frame,
+            text=" ⚙️ SETTINGS",
+            fg_color="transparent",
+            text_color=("gray20", "gray80"),
+            hover_color=("gray80", "gray20"),
+            anchor="w",
+            height=40,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            command=lambda: self.select_page("settings"),
+        )
+        self.btn_nastaveni.grid(row=8, column=0, padx=12, pady=4, sticky="ew")
+
+        self.btn_about = ctk.CTkButton(
+            self.sidebar_frame,
+            text=" ℹ️ ABOUT",
+            fg_color="transparent",
+            text_color=("gray20", "gray80"),
+            hover_color=("gray80", "gray20"),
+            anchor="w",
+            height=40,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            command=lambda: self.select_page("about"),
+        )
+        self.btn_about.grid(row=9, column=0, padx=12, pady=4, sticky="ew")
+
+        self.version_label = ctk.CTkLabel(
+            self.sidebar_frame,
+            text=f"v{APP_VERSION}",
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            text_color=("gray55", "gray45"),
+        )
+        self.version_label.grid(row=11, column=0, padx=20, pady=(0, 16), sticky="sw")
+ 
+        self.content_frame = ctk.CTkFrame(self, fg_color="transparent") 
+        self.content_frame.grid(row=0, column=1, sticky="nsew", padx=20, pady=20) 
+        self.content_frame.grid_rowconfigure(0, weight=1)
+        self.content_frame.grid_columnconfigure(0, weight=1)
+ 
+        self.create_work_view() 
+        self.create_settings_view() 
+        self.create_photo_trends_view() 
+        self.create_about_view() 
+ 
+        sys.stdout = CustomStdout(self.log_from_stdout) 
+        self.select_page("3")
+        self.bind("<Configure>", self._on_window_configure) 
+ 
+        self.update_ui_language()
+        self.language.trace_add("write", self.on_language_change)
+ 
+    def create_work_view(self): 
+        self.work_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.work_frame.grid_columnconfigure(0, weight=1)
+        self.work_frame.grid_rowconfigure(0, weight=1)
+
+        self.work_scroll = ctk.CTkScrollableFrame(self.work_frame, fg_color="transparent")
+        self.work_scroll.grid(row=0, column=0, sticky="nsew")
+
+        self.work_header = ctk.CTkFrame(self.work_scroll, fg_color="transparent") 
+        self.work_header.pack(fill="x", pady=(0, 20)) 
+
+        self.work_title = ctk.CTkLabel( 
+            self.work_header, text="Mode", font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold") 
+        ) 
+        self.work_title.pack(side="left", anchor="w") 
+
+        self.status_badge = ctk.CTkLabel( 
+            self.work_header, 
+            text="Ready", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+            fg_color=("gray85", "gray25"), 
+            corner_radius=8, 
+            text_color=("gray30", "gray70"),
+            padx=12,
+            pady=4,
+        ) 
+        self.status_badge.pack(side="right", anchor="e") 
+ 
+        self.f_card = CardFrame(
+            self.work_scroll,
+            title="Data Source",
+            subtitle="Folder with JPG, PNG, WEBP and other supported images",
+        )
+        self.f_card.pack(fill="x", pady=(0, 15)) 
+        
+        self.f_entry = ctk.CTkEntry( 
+            self.f_card.content, 
+            textvariable=self.selected_folder, 
+            placeholder_text="Select image folder...", 
+            height=35
+        ) 
+        self.f_entry.pack(side="left", fill="x", expand=True, padx=(0, 10)) 
+        self.f_btn = ctk.CTkButton( 
+            self.f_card.content, text="Browse...", width=100, height=35, command=self.browse_folder 
+        ) 
+        self.f_btn.pack(side="right") 
+ 
+        self.upscale_settings_frame = CardFrame(
+            self.work_scroll,
+            title="Upscale Settings",
+            subtitle="GPU engine, model and face restoration strength",
+        )
+         
+        self.row2_frame = ctk.CTkFrame(self.upscale_settings_frame.content, fg_color="transparent") 
+        self.row2_frame.pack(fill="x", pady=(0, 15)) 
+        self.row2_frame.grid_columnconfigure(0, weight=1, uniform="row2")
+        self.row2_frame.grid_columnconfigure(1, weight=1, uniform="row2")
+
+        self.engine_sub_frame = ctk.CTkFrame(self.row2_frame, fg_color="transparent") 
+        self.engine_sub_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.lbl_engine = ctk.CTkLabel( 
+            self.engine_sub_frame, 
+            text="COMPUTE ENGINE", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+        ) 
+        self.lbl_engine.pack(anchor="w", pady=(0, 4)) 
+        self.dropdown_engine = ctk.CTkOptionMenu( 
+            self.engine_sub_frame, 
+            values=["Auto", "CUDA (Nvidia GPU)", "CPU", "MPS (Apple)", "NPU / AMD (DirectML)"], 
+            variable=self.compute_engine, 
+            height=35, 
+        ) 
+        self.dropdown_engine.pack(fill="x") 
+ 
+        self.umodel_sub_frame = ctk.CTkFrame(self.row2_frame, fg_color="transparent") 
+        self.umodel_sub_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        self.lbl_umodel = ctk.CTkLabel( 
+            self.umodel_sub_frame, 
+            text="UPSCALE MODEL", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+        ) 
+        self.lbl_umodel.pack(anchor="w", pady=(0, 4)) 
+        self.dropdown_umodel = ctk.CTkOptionMenu( 
+            self.umodel_sub_frame, 
+            values=[
+                "RealESRGAN_x4plus",
+                "RealESRGAN_x2plus",
+                "RealESRNet_x4plus",
+                "realesr-general-wdn-x4v3",
+                "realesr-general-x4v3",
+                "RealESRGAN_x4plus_anime_6B"
+            ], 
+            variable=self.upscale_model, 
+            height=35, 
+        ) 
+        self.dropdown_umodel.pack(fill="x") 
+ 
+        self.row3_frame = ctk.CTkFrame(self.upscale_settings_frame.content, fg_color="transparent") 
+        self.row3_frame.pack(fill="x", pady=(0, 15)) 
+        self.row3_frame.grid_columnconfigure(0, weight=1, uniform="row3")
+        self.row3_frame.grid_columnconfigure(1, weight=1, uniform="row3")
+
+        self.multiplier_sub_frame = ctk.CTkFrame(self.row3_frame, fg_color="transparent") 
+        self.multiplier_sub_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.lbl_multiplier = ctk.CTkLabel( 
+            self.multiplier_sub_frame, 
+            text="UPSCALE MULTIPLIER", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+        ) 
+        self.lbl_multiplier.pack(anchor="w", pady=(0, 4)) 
+        self.entry_multiplier = ctk.CTkEntry( 
+            self.multiplier_sub_frame, 
+            textvariable=self.upscale_multiplier, 
+            height=35, 
+        ) 
+        self.entry_multiplier.pack(fill="x") 
+ 
+        self.tile_sub_frame = ctk.CTkFrame(self.row3_frame, fg_color="transparent") 
+        self.tile_sub_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        self.lbl_tile = ctk.CTkLabel( 
+            self.tile_sub_frame, 
+            text="TILE SIZE (VRAM)", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+        ) 
+        self.lbl_tile.pack(anchor="w", pady=(0, 4)) 
+        self.dropdown_tile = ctk.CTkOptionMenu( 
+            self.tile_sub_frame, 
+            values=["Small memory (Tile 128)", "Medium Memory (Tile 256)", "Large memory (Tile 512)"], 
+            variable=self.tile_size, 
+            height=35, 
+        ) 
+        self.dropdown_tile.pack(fill="x") 
+ 
+        self.row4_frame = ctk.CTkFrame(self.upscale_settings_frame.content, fg_color="transparent") 
+        self.row4_frame.pack(fill="both", expand=True, pady=(0, 5)) 
+ 
+        self.face_sub_frame = ctk.CTkFrame(self.row4_frame, fg_color="transparent") 
+        self.face_sub_frame.pack(side="left", fill="both", expand=True, padx=(0, 0)) 
+        self.lbl_face = ctk.CTkLabel( 
+            self.face_sub_frame, 
+            text="FACE FIX STRENGTH", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+        ) 
+        self.lbl_face.pack(anchor="w", pady=(0, 4)) 
+         
+        self.face_slider_frame = ctk.CTkFrame(self.face_sub_frame, fg_color="transparent") 
+        self.face_slider_frame.pack(fill="x") 
+        self.slider_face = ctk.CTkSlider( 
+            self.face_slider_frame,  
+            from_=0.0,  
+            to=1.0,  
+            variable=self.face_fix_weight, 
+            number_of_steps=100 
+        ) 
+        self.slider_face.pack(side="left", fill="x", expand=True) 
+        self.lbl_face_val = ctk.CTkLabel(self.face_slider_frame, text="0.97", width=40, font=ctk.CTkFont(family="Segoe UI", weight="bold")) 
+        self.lbl_face_val.pack(side="right", padx=(10, 0)) 
+         
+        def update_face_lbl(*args): 
+            self.lbl_face_val.configure(text=f"{self.face_fix_weight.get():.2f}") 
+        self.face_fix_weight.trace_add("write", update_face_lbl) 
+        update_face_lbl() 
+        
+        self.row5_frame = ctk.CTkFrame(self.work_scroll, fg_color="transparent") 
+        self.row5_frame.pack(fill="x", pady=(10, 5)) 
+        self.checkbox_limit_size = ctk.CTkCheckBox( 
+            self.row5_frame, 
+            text="LIMIT FILE SIZE TO 46MB", 
+            variable=self.limit_file_size, 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+            fg_color=ACCENT_COLOR, 
+            hover_color=ACCENT_HOVER, 
+        ) 
+        self.checkbox_limit_size.pack(anchor="w", padx=5) 
+ 
+        self.start_btn = ctk.CTkButton( 
+            self.work_scroll, 
+            text="START ACTION", 
+            height=48, 
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"), 
+            fg_color=ACCENT_GREEN,
+            hover_color=ACCENT_GREEN_HOVER,
+            text_color="white",
+            corner_radius=10,
+            command=self.start_processing_thread, 
+        ) 
+        self.start_btn.pack(fill="x", pady=(20, 10)) 
+ 
+        # Progress bar + percent label: side-by-side layout with transparent background
+        # to avoid overlapping and visible background box artifacts.
+        self.progress_wrapper = ctk.CTkFrame(
+            self.work_scroll,
+            fg_color="transparent",
+            height=26,
+        )
+        self.progress_wrapper.pack(fill="x", pady=(0, 5))
+
+        self.progress_label = ctk.CTkLabel(
+            self.progress_wrapper,
+            text="0%",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=("gray15", "gray90"),
+            fg_color="transparent",
+        )
+        self.progress_label.pack(side="right", padx=(10, 0))
+
+        self.progress_bar = ctk.CTkProgressBar(
+            self.progress_wrapper,
+            height=12,
+            progress_color=ACCENT_GREEN,
+            border_width=0,
+        )
+        self.progress_bar.pack(side="left", fill="x", expand=True, pady=7)
+        self.progress_bar.set(0)
+
+        self.log_card = CardFrame(self.work_scroll, title="Activity Log", subtitle="Processing output and API messages")
+        self.log_card.pack(fill="both", expand=True, pady=(10, 0))
+
+        log_toolbar = ctk.CTkFrame(self.log_card.content, fg_color="transparent")
+        log_toolbar.pack(fill="x", pady=(0, 8))
+        self.clear_log_btn = ctk.CTkButton(
+            log_toolbar,
+            text="Clear log",
+            width=90,
+            height=28,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            fg_color=("gray85", "gray30"),
+            hover_color=("gray75", "gray40"),
+            text_color=("gray25", "gray85"),
+            command=self.clear_log,
+        )
+        self.clear_log_btn.pack(side="right")
+
+        log_container = ctk.CTkFrame(self.log_card.content, fg_color="transparent")
+        log_container.pack(fill="both", expand=True)
+
+        self.log_text = ctk.CTkTextbox(
+            log_container,
+            font=ctk.CTkFont(family="Consolas", size=12),
+            fg_color=("gray96", "gray10"),
+            corner_radius=10,
+            border_width=1,
+            border_color=CARD_BORDER,
+            wrap="none",
+        )
+        self.log_text.pack(fill="both", expand=True)
+        self.log_text.bind("<Enter>", lambda e: self.log_text.focus_set())
+        self.log_text.bind("<MouseWheel>", self._on_log_mousewheel)
+        self.log_text.bind("<Button-4>", self._on_log_mousewheel)
+        self.log_text.bind("<Button-5>", self._on_log_mousewheel)
+ 
+    def create_settings_view(self): 
+        self.settings_frame = ctk.CTkScrollableFrame(self.content_frame, fg_color="transparent") 
+        self.sett_title = ctk.CTkLabel( 
+            self.settings_frame, 
+            text="AI Tools Configuration", 
+            font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold"), 
+        ) 
+        self.sett_title.pack(anchor="w", pady=(0, 20)) 
+ 
+        self.settings_card = CardFrame(self.settings_frame, title="Provider Settings")
+        self.settings_card.pack(fill="x", pady=(0, 15))
+
+        self.row1_frame = ctk.CTkFrame(self.settings_card.content, fg_color="transparent") 
+        self.row1_frame.pack(fill="x", pady=(0, 15)) 
+        self.row1_frame.grid_columnconfigure(0, weight=1, uniform="sett_row1")
+        self.row1_frame.grid_columnconfigure(1, weight=1, uniform="sett_row1")
+
+        self.plat_sub_frame = ctk.CTkFrame(self.row1_frame, fg_color="transparent") 
+        self.plat_sub_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.lbl_platform = ctk.CTkLabel( 
+            self.plat_sub_frame, 
+            text="PLATFORM", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+        ) 
+        self.lbl_platform.pack(anchor="w", pady=(0, 4)) 
+        self.dropdown_provider = ctk.CTkOptionMenu( 
+            self.plat_sub_frame, 
+            values=["Google Gemini", "OpenAI ChatGPT"], 
+            variable=self.ai_provider, 
+            command=self.on_provider_change, 
+            height=35, 
+        ) 
+        self.dropdown_provider.pack(fill="x") 
+ 
+        self.key_sub_frame = ctk.CTkFrame(self.row1_frame, fg_color="transparent") 
+        self.key_sub_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        self.lbl_key = ctk.CTkLabel( 
+            self.key_sub_frame, 
+            text="API KEY", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+        ) 
+        self.lbl_key.pack(anchor="w", pady=(0, 4)) 
+        self.entry_key = ctk.CTkEntry( 
+            self.key_sub_frame, 
+            textvariable=self.api_key, 
+            placeholder_text="Enter secret API key...", 
+            show="*", 
+            height=35, 
+        ) 
+        self.entry_key.pack(fill="x") 
+ 
+        self.model_card = CardFrame(self.settings_frame, title="Model Configuration")
+        self.model_card.pack(fill="x", pady=(0, 15))
+
+        self.lbl_model = ctk.CTkLabel( 
+            self.model_card.content, 
+            text="MODEL", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+        ) 
+        self.lbl_model.pack(anchor="w", pady=(0, 4)) 
+        self.dropdown_model = ctk.CTkOptionMenu( 
+            self.model_card.content, 
+            values=[], 
+            variable=self.model_name, 
+            command=self.on_model_change, 
+            height=35, 
+        ) 
+        self.dropdown_model.pack(fill="x", pady=(0, 10)) 
+ 
+        self.custom_model_frame = ctk.CTkFrame(self.model_card.content, fg_color="transparent") 
+        self.lbl_custom_model = ctk.CTkLabel( 
+            self.custom_model_frame, 
+            text="MANUAL MODEL ENTRY (ADVANCED):", 
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
+            text_color="#e67e22", 
+        ) 
+        self.lbl_custom_model.pack(anchor="w", pady=(5, 4)) 
+        self.entry_custom_model = ctk.CTkEntry( 
+            self.custom_model_frame, 
+            textvariable=self.custom_model_name, 
+            placeholder_text="Enter exact identifier (e.g. gemini-3.1-flash-lite-preview)", 
+            height=35, 
+        ) 
+        self.entry_custom_model.pack(fill="x") 
+ 
+        self.update_model_dropdown_list() 
+
+        # Language Settings Card
+        self.lang_card = CardFrame(self.settings_frame, title="App Settings")
+        self.lang_card.pack(fill="x", pady=(0, 15))
+
+        self.lbl_language = ctk.CTkLabel(
+            self.lang_card.content,
+            text="INTERFACE LANGUAGE",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        )
+        self.lbl_language.pack(anchor="w", pady=(0, 4))
+        self.dropdown_language = ctk.CTkOptionMenu(
+            self.lang_card.content,
+            values=["English", "Čeština"],
+            variable=self.language,
+            height=35,
+        )
+        self.dropdown_language.pack(fill="x")
+ 
+    def create_photo_trends_view(self): 
+        self.photo_trends_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent") 
+        self.photo_trends_frame.grid_rowconfigure(0, weight=0)
+        self.photo_trends_frame.grid_rowconfigure(1, weight=1)
+        self.photo_trends_frame.grid_columnconfigure(0, weight=1)
+
+        self.p_trends_title = ctk.CTkLabel( 
+            self.photo_trends_frame, 
+            text="Market Trends", 
+            font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold"), 
+        ) 
+        self.p_trends_title.grid(row=0, column=0, sticky="w", pady=(0, 20)) 
+ 
+        self.trends_controls_card = CardFrame(self.photo_trends_frame, title="Scanner Controls")
+        self.trends_controls_card.grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 15))
+
+        self.photo_start_btn = ctk.CTkButton( 
+            self.trends_controls_card.content, 
+            text="SCAN MARKET", 
+            height=48, 
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"), 
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER, 
+            text_color="white",
+            corner_radius=10,
+            command=self.start_photo_trends_thread, 
+        ) 
+        self.photo_start_btn.pack(fill="x") 
+ 
+        self.photo_progress_wrapper = ctk.CTkFrame(
+            self.trends_controls_card.content,
+            fg_color="transparent",
+            height=26,
+        )
+        self.photo_progress_wrapper.pack(fill="x", pady=(15, 0))
+
+        self.photo_progress_label = ctk.CTkLabel(
+            self.photo_progress_wrapper,
+            text="0%",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=("gray15", "gray90"),
+            fg_color="transparent",
+        )
+        self.photo_progress_label.pack(side="right", padx=(10, 0))
+
+        self.photo_progress = ctk.CTkProgressBar(
+            self.photo_progress_wrapper,
+            height=10,
+            progress_color=ACCENT_BLUE,
+            border_width=0,
+        )
+        self.photo_progress.pack(side="left", fill="x", expand=True, pady=8)
+        self.photo_progress.set(0) 
+ 
+        self.trends_data_card = CardFrame(self.photo_trends_frame, title="Trending Keywords Data")
+        self.trends_data_card.grid(row=1, column=0, sticky="nsew", pady=(0, 15))
+
+        style = ttk.Style()
+        style.theme_use("default")
+
+        is_dark = ctk.get_appearance_mode() == "Dark"
+        bg_color = CARD_BG[1] if is_dark else CARD_BG[0]
+        text_color = "#e2e8f0" if is_dark else "#1e293b"
+        heading_bg = "#334155" if is_dark else "#e2e8f0"
+        selected_color = ACCENT_COLOR
+
+        style.configure(
+            "Clean.Treeview",
+            background=bg_color,
+            foreground=text_color,
+            fieldbackground=bg_color,
+            borderwidth=0,
+            rowheight=36,
+            font=("Segoe UI", 12),
+        )
+        style.configure(
+            "Clean.Treeview.Heading",
+            background=heading_bg,
+            foreground=text_color,
+            borderwidth=0,
+            font=("Segoe UI", 12, "bold"),
+        )
+        style.map("Clean.Treeview", background=[("selected", selected_color)], foreground=[("selected", "white")])
+        style.map("Clean.Treeview.Heading", background=[("active", heading_bg)])
+ 
+        self.trends_data_card.content.grid_rowconfigure(0, weight=1)
+        self.trends_data_card.content.grid_columnconfigure(0, weight=1)
+
+        self.table_container = ctk.CTkFrame(self.trends_data_card.content, fg_color="transparent") 
+        self.table_container.grid(row=0, column=0, sticky="nsew")
+        self.table_container.grid_rowconfigure(0, weight=1)
+        self.table_container.grid_columnconfigure(0, weight=1)
+ 
+        columns = ("platform", "phrase") 
+        self.tree = ttk.Treeview( 
+            self.table_container, 
+            columns=columns, 
+            show="headings", 
+            style="Clean.Treeview", 
+        ) 
+ 
+        self.tree.heading("platform", text="Stock Agency") 
+        self.tree.heading("phrase", text="Keyword / Phrase (What to shoot)") 
+ 
+        self.tree.column("platform", width=180, minwidth=120, anchor="center", stretch=False) 
+        self.tree.column("phrase", width=600, minwidth=200, anchor="w", stretch=True) 
+
+        self.table_container.bind("<Configure>", self._resize_trends_columns)
+ 
+        scrollbar = ctk.CTkScrollbar(
+            self.table_container,
+            orientation="vertical",
+        ) 
+        self.tree.configure(yscrollcommand=scrollbar.set) 
+        scrollbar.configure(command=self.tree.yview)
+ 
+        self.tree.pack(side="left", fill="both", expand=True) 
+        scrollbar.pack(side="right", fill="y") 
+
+        self.trends_empty_hint = ctk.CTkLabel( 
+            self.trends_data_card.content, 
+            text="No trend data yet — click SCAN MARKET to fetch keywords.", 
+            font=ctk.CTkFont(family="Segoe UI", size=12), 
+            text_color=("gray50", "gray55"),
+        ) 
+        self.trends_empty_hint.grid(row=1, column=0, sticky="w", pady=(8, 0)) 
+ 
+        self.photo_export_btn = ctk.CTkButton( 
+            self.photo_trends_frame, 
+            text="EXPORT TO TEXT FILE", 
+            height=45, 
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"), 
+            fg_color="#27ae60", 
+            hover_color="#229954",
+            text_color="white",
+            command=self.export_photo_trends_to_txt, 
+        ) 
+        self.photo_export_btn.grid(row=2, column=0, sticky="ew") 
+  
+    def create_about_view(self):
+        self.about_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.about_frame.grid_columnconfigure(0, weight=1)
+        self.about_frame.grid_rowconfigure(0, weight=1)
+
+        about_scroll = ctk.CTkScrollableFrame(self.about_frame, fg_color="transparent")
+        about_scroll.grid(row=0, column=0, sticky="nsew")
+        about_scroll.grid_columnconfigure(0, weight=1)
+
+        title_frame = ctk.CTkFrame(about_scroll, fg_color="transparent")
+        title_frame.pack(fill="x", pady=(0, 20))
+        
+        self.about_title = ctk.CTkLabel(
+            title_frame,
+            text="Help & About",
+            font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold")
+        )
+        self.about_title.pack(side="left", anchor="w")
+
+        self.card_models = CardFrame(
+            about_scroll,
+            title="AI Models for Image Upscaling (Upscale)",
+            subtitle="Description and recommended usage of integrated AI models"
+        )
+        self.card_models.pack(fill="x", pady=(0, 15))
+
+        models_text = (
+            "• RealESRGAN_x4plus (General):\n"
+            "  Suitable for standard and real-world photographs. Provides high sharpness and detail. However, it may "
+            "sometimes generate subtle patterns or artifacts on flat, uniform areas (e.g. sky).\n\n"
+            "• RealESRGAN_x2plus (Native 2x):\n"
+            "  Specifically trained for 2x upscaling. If you do not require 4x upscaling, this model is the ideal choice. "
+            "It is significantly faster, consumes far less GPU memory (VRAM), and the resulting image does not suffer "
+            "from artifacts caused by downsampling from 4x.\n\n"
+            "• RealESRNet_x4plus (Smooth / Artifact-free):\n"
+            "  An alternative model to x4plus. Unlike the GAN version, it does not generate artificial textures and "
+            "prevents typical 'painted' patterns. Good for portraits, smooth surfaces, or product shots.\n\n"
+            "• realesr-general-wdn-x4v3 (Denoise & Clean):\n"
+            "  General model supplemented with a noise reduction module (Wide Denoise). Removes JPEG compression "
+            "artifacts and grain. This is the best choice for cleaning up photos before submitting to stock agencies.\n\n"
+            "• realesr-general-x4v3 (Fast General):\n"
+            "  Very fast and lightweight general model. Offers a good balance of speed and quality for standard, "
+            "less demanding images.\n\n"
+            "• RealESRGAN_x4plus_anime_6B (Illustrations):\n"
+            "  Optimized exclusively for drawings, anime, vector graphics, logos, and flat illustrations."
+        )
+
+        self.lbl_models_desc = ctk.CTkLabel(
+            self.card_models.content,
+            text=models_text,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=("gray20", "gray85"),
+            justify="left",
+            anchor="w",
+            wraplength=600
+        )
+        self.lbl_models_desc.pack(fill="x", anchor="w")
+
+        self.card_settings = CardFrame(
+            about_scroll,
+            title="Settings & Parameters Description",
+            subtitle="How to correctly configure the application for best results"
+        )
+        self.card_settings.pack(fill="x", pady=(0, 15))
+
+        settings_text = (
+            "• Compute Engine (Hardware unit):\n"
+            "  - CUDA (Nvidia GPU): Fastest choice for computers with dedicated Nvidia graphics cards.\n"
+            "  - CPU: Calculations run on the processor. This option is very slow.\n"
+            "  - MPS (Apple): Hardware acceleration for Apple Mac computers (M1/M2/M3).\n"
+            "  - NPU / AMD (DirectML): Support for AMD graphics cards and dedicated NPU units (requires torch-directml).\n"
+            "  - Auto: Automatically selects the fastest available computing unit on your system.\n\n"
+            "• Face Fix Strength (Face restoration intensity):\n"
+            "  Uses GFPGAN v1.4 model to detect and restore blurry or low-quality faces in the image. "
+            "The value determines the blend ratio of the restored face with the original image. The default value of 0.97 "
+            "ensures natural-looking retouching while preserving the original identity of the face.\n\n"
+            "• Tile Size (VRAM partitioning):\n"
+            "  Splits the processed image into smaller pieces (tiles), which saves graphics card memory (VRAM). "
+            "If the program crashes with an Out of Memory error during upscaling, lower the tile size to "
+            "Small memory (Tile 128).\n\n"
+            "• AI Tagging & Metadata:\n"
+            "  The program analyzes the resulting images using advanced visual AI models (Google Gemini or OpenAI). "
+            "It then automatically generates and writes keywords, titles, and descriptions directly into the file "
+            "(supporting EXIF, IPTC, and XMP standard fields)."
+        )
+
+        self.lbl_settings_desc = ctk.CTkLabel(
+            self.card_settings.content,
+            text=settings_text,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=("gray20", "gray85"),
+            justify="left",
+            anchor="w",
+            wraplength=600
+        )
+        self.lbl_settings_desc.pack(fill="x", anchor="w")
+
+        self.card_formats = CardFrame(
+            about_scroll,
+            title="Supported Formats & Storage",
+            subtitle="Information about supported input files and output storage structure"
+        )
+        self.card_formats.pack(fill="x", pady=(0, 15))
+
+        self.lbl_formats_desc = ctk.CTkLabel(
+            self.card_formats.content,
+            text="",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=("gray20", "gray85"),
+            justify="left",
+            anchor="w",
+            wraplength=600
+        )
+        self.lbl_formats_desc.pack(fill="x", anchor="w")
+
+        self.card_app = CardFrame(
+            about_scroll,
+            title="About Application",
+            subtitle="Version and system information"
+        )
+        self.card_app.pack(fill="x", pady=(0, 10))
+
+        app_info_text = (
+            f"Name: MicrostockForge – Automation Engine\n"
+            f"Version: {APP_VERSION}\n"
+            f"Author: {APP_AUTHOR}\n"
+            f"Face Restoration Model: GFPGAN v1.4 (Clean Arch)\n"
+            f"Metadata Engine: pyexiv2 (EXIF, IPTC, XMP standard)\n"
+            f"Runtime Environment: Python {sys.version.split()[0]} | CTk {ctk.__version__}"
+        )
+
+        self.lbl_app_info = ctk.CTkLabel(
+            self.card_app.content,
+            text=app_info_text,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=("gray30", "gray80"),
+            justify="left",
+            anchor="w",
+            wraplength=600
+        )
+        self.lbl_app_info.pack(fill="x", anchor="w")
+
+        # Dynamic responsive wraplength bindings
+        self.card_models.content.bind("<Configure>", lambda e: self._resize_label_wrap(e, self.lbl_models_desc))
+        self.card_settings.content.bind("<Configure>", lambda e: self._resize_label_wrap(e, self.lbl_settings_desc))
+        self.card_app.content.bind("<Configure>", lambda e: self._resize_label_wrap(e, self.lbl_app_info))
+
+
+    def _resize_label_wrap(self, event, label):
+        if event.widget == label.master:
+            width = event.width - 16
+            if width > 50:
+                label.configure(wraplength=width)
+
+    def on_provider_change(self, choice): 
+        if choice == "Google Gemini": 
+            self.model_name.set("gemini-3.1-flash-lite-preview") 
+        else: 
+            self.model_name.set("gpt-4o") 
+        self.update_model_dropdown_list() 
+        self.save_config() 
+ 
+    def on_model_change(self, choice): 
+        if choice == "Custom model...": 
+            self.custom_model_frame.pack(fill="x", pady=(5, 15)) 
+        else: 
+            self.custom_model_frame.pack_forget() 
+        self.save_config() 
+ 
+    def update_model_dropdown_list(self): 
+        if self.ai_provider.get() == "Google Gemini": 
+            list_models = [ 
+                "gemini-3.1-flash-lite-preview", 
+                "gemini-2.5-flash", 
+                "gemini-2.5-pro", 
+                "gemini-1.5-flash", 
+                "Custom model...", 
+            ] 
+        else: 
+            list_models = [ 
+                "gpt-4o", 
+                "gpt-4o-mini", 
+                "gpt-4-turbo", 
+                "gpt-3.5-turbo", 
+                "Custom model...", 
+            ] 
+        self.dropdown_model.configure(values=list_models) 
+        if self.model_name.get() == "Custom model...": 
+            self.custom_model_frame.pack(fill="x", pady=(5, 15)) 
+        else: 
+            self.custom_model_frame.pack_forget() 
+ 
+    def select_page(self, page_id): 
+        if self.processing and page_id in ["settings", "photo_trends", "about"]: 
+            return 
+ 
+        for btn in (self.btn_zveitsit, self.btn_metadata, self.btn_komplet, self.btn_photo_trends, self.btn_nastaveni, self.btn_about): 
+            btn.configure(text_color=("gray20", "gray80")) 
+            self._nav_btn_idle(btn) 
+ 
+        self.work_frame.pack_forget() 
+        self.settings_frame.pack_forget() 
+        self.photo_trends_frame.pack_forget() 
+        self.about_frame.pack_forget() 
+ 
+        if page_id in ["1", "2", "3"]: 
+            self.current_mode = page_id 
+            self.work_frame.pack(fill="both", expand=True) 
+            t = TRANSLATIONS[self.language.get()]
+            if page_id == "1": 
+                self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
+                self.upscale_settings_frame.pack(fill="both", expand=True, pady=(0, 15), before=self.row5_frame) 
+                self.work_title.configure( 
+                    text=t["mode_upscale_only"]
+                ) 
+                self._nav_btn_active(self.btn_zveitsit) 
+                self.set_status(t["status_upscale"], ("#d5e8f7", "#1e3a5f")) 
+            elif page_id == "2": 
+                self.upscale_settings_frame.pack_forget() 
+                self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
+                self.work_title.configure( 
+                    text=t["mode_metadata_only"]
+                ) 
+                self._nav_btn_active(self.btn_metadata) 
+                self.set_status(t["status_metadata"], ("#e8dff5", "#2d2440")) 
+            elif page_id == "3": 
+                self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
+                self.upscale_settings_frame.pack(fill="both", expand=True, pady=(0, 15), before=self.row5_frame) 
+                self.work_title.configure( 
+                    text=t["mode_complete"]
+                ) 
+                self._nav_btn_active(self.btn_komplet) 
+                self.set_status(t["status_complete"], ("#d5f0e0", "#1e3d2f")) 
+        elif page_id == "photo_trends": 
+            self.photo_trends_frame.pack(fill="both", expand=True) 
+            self._nav_btn_active(self.btn_photo_trends) 
+            t = TRANSLATIONS[self.language.get()]
+            self.set_status(t["status_trends"], ("#d5e3f7", "#1a2f4a")) 
+            self.after_idle(self._resize_trends_columns) 
+        elif page_id == "settings": 
+            self.settings_frame.pack(fill="both", expand=True) 
+            self._nav_btn_active(self.btn_nastaveni) 
+            t = TRANSLATIONS[self.language.get()]
+            self.set_status(t["status_settings"], ("gray85", "gray25")) 
+        elif page_id == "about": 
+            self.about_frame.pack(fill="both", expand=True) 
+            self._nav_btn_active(self.btn_about) 
+            t = TRANSLATIONS[self.language.get()]
+            self.set_status(t["status_about"], ("#e3f2fd", "#0d47a1")) 
+
+
+    def _on_window_configure(self, event=None):
+        if event is not None and event.widget is not self:
+            return
+        if hasattr(self, "tree"):
+            self._resize_trends_columns()
+
+    def _resize_trends_columns(self, event=None):
+        if event is not None and event.widget is not self.table_container:
+            return
+        if not hasattr(self, "tree") or not self.table_container.winfo_exists():
+            return
+        total = self.table_container.winfo_width()
+        if total < 80:
+            return
+        scrollbar_w = 18
+        platform_w = max(120, min(220, int(total * 0.24)))
+        phrase_w = max(200, total - platform_w - scrollbar_w)
+        self.tree.column("platform", width=platform_w)
+        self.tree.column("phrase", width=phrase_w)
+
+    def browse_folder(self): 
+        folder = filedialog.askdirectory() 
+        if folder: 
+            self.selected_folder.set(folder) 
+            self.save_config() 
+
+    def _process_ui_queue(self): 
+        while True: 
+            try: 
+                fn = self.ui_queue.get_nowait() 
+            except Empty: 
+                break 
+            try: 
+                fn() 
+            except Exception: 
+                pass 
+        self.after(50, self._process_ui_queue) 
+ 
+    def run_on_ui(self, fn): 
+        if threading.current_thread() is threading.main_thread(): 
+            fn() 
+        else: 
+            self.ui_queue.put(fn) 
+
+    def set_progress(self, value): 
+        def _update(): 
+            self.progress_bar.set(value) 
+            self.progress_label.configure(text=f"{int(value * 100)}%") 
+        self.run_on_ui(_update) 
+
+    def set_photo_progress(self, value): 
+        def _update():
+            self.photo_progress.set(value)
+            self.photo_progress_label.configure(text=f"{int(value * 100)}%")
+        self.run_on_ui(_update) 
+
+    def set_status(self, text, color=None): 
+        def _update(): 
+            self.status_badge.configure(text=text) 
+            if color: 
+                self.status_badge.configure(fg_color=color) 
+        self.run_on_ui(_update) 
+
+    def _on_log_mousewheel(self, event): 
+        if event.num == 4 or event.delta > 0: 
+            self.log_text.yview_scroll(-1, "units") 
+        else: 
+            self.log_text.yview_scroll(1, "units") 
+        return "break" 
+
+    def _nav_btn_idle(self, btn): 
+        btn.configure( 
+            fg_color="transparent", 
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="normal"), 
+        ) 
+
+    def _nav_btn_active(self, btn):
+        btn.configure(
+            fg_color=(ACCENT_COLOR, ACCENT_HOVER),
+            text_color="white",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+        )
+
+    def clear_log(self):
+        self.log_text.delete("1.0", tk.END)
+
+    def log(self, message): 
+        def _write(): 
+            self.log_text.insert(tk.END, f"{message}\n") 
+            self.log_text.see(tk.END) 
+        self.run_on_ui(_write) 
+ 
+ 
+    def log_from_stdout(self, message): 
+        cleaned = message.strip() 
+        if cleaned: 
+            if "Tile" in cleaned: 
+                try: 
+                    match = re.search(r"Tile\s+(\d+)/(\d+)", cleaned) 
+                    if match: 
+                        current_tile = int(match.group(1)) 
+                        total_tiles = int(match.group(2)) 
+                        total_f = getattr(self, "total_files", 1)
+                        if total_f < 1:
+                            total_f = 1
+                        intra_progress = (current_tile / total_tiles) * (0.4 / total_f) 
+                        self.set_progress(self.current_base_progress + intra_progress) 
+                except (ValueError, ZeroDivisionError): 
+                    pass 
+ 
+            if self.processing and not getattr(self, "running_trends", False): 
+                self.log(f"   {cleaned}") 
+
+    def t(self, key):
+        lang = self.language.get()
+        return TRANSLATIONS.get(lang, TRANSLATIONS["English"]).get(key, key)
+
+    def on_language_change(self, *args):
+        self.save_config()
+        self.update_ui_language()
+
+    def update_ui_language(self):
+        lang = self.language.get()
+        t = TRANSLATIONS[lang]
+
+        # 1. Window title
+        self.title(t["window_title"])
+
+        # 2. Sidebar elements
+        if hasattr(self, "logo_label") and self.logo_label:
+            pass # Logo image remains same
+        elif hasattr(self, "logo_text_label") and self.logo_text_label:
+            self.logo_text_label.configure(text=t["sidebar_title"])
+        
+        if hasattr(self, "logo_subtitle") and self.logo_subtitle:
+            self.logo_subtitle.configure(text=t["sidebar_subtitle"])
+            
+        self.btn_zveitsit.configure(text=t["menu_upscale"])
+        self.btn_metadata.configure(text=t["menu_metadata"])
+        self.btn_komplet.configure(text=t["menu_complete"])
+        self.btn_photo_trends.configure(text=t["menu_trends"])
+        self.btn_nastaveni.configure(text=t["menu_settings"])
+        self.btn_about.configure(text=t["menu_about"])
+        self.version_label.configure(text=f"v{APP_VERSION} ({'EN' if lang == 'English' else 'CZ'})")
+
+        # 3. Work View (Zvětšení & Metadata)
+        if self.current_mode == "1":
+            self.work_title.configure(text=t["mode_upscale_only"])
+            self.set_status(t["status_upscale"], ("#d5e8f7", "#1e3a5f"))
+        elif self.current_mode == "2":
+            self.work_title.configure(text=t["mode_metadata_only"])
+            self.set_status(t["status_metadata"], ("#e8dff5", "#2d2440"))
+        elif self.current_mode == "3":
+            self.work_title.configure(text=t["mode_complete"])
+            self.set_status(t["status_complete"], ("#d5f0e0", "#1e3d2f"))
+
+        self.status_badge.configure(text=t["status_ready"])
+        self.f_card.update_title_and_subtitle(t["card_data_source_title"], t["card_data_source_sub"])
+        self.f_entry.configure(placeholder_text=t["placeholder_select_folder"])
+        self.f_btn.configure(text=t["btn_browse"])
+
+        self.upscale_settings_frame.update_title_and_subtitle(t["card_upscale_settings_title"], t["card_upscale_settings_sub"])
+        self.lbl_engine.configure(text=t["lbl_compute_engine"])
+        
+        # Engine dropdown value mapping
+        curr_engine = self.compute_engine.get()
+        eng_val = "Auto"
+        if curr_engine in ["Auto", "Automaticky"]:
+            eng_val = "Auto"
+        elif curr_engine == "CUDA (Nvidia GPU)":
+            eng_val = "CUDA (Nvidia GPU)"
+        elif curr_engine == "CPU":
+            eng_val = "CPU"
+        elif curr_engine == "MPS (Apple)":
+            eng_val = "MPS (Apple)"
+        elif curr_engine == "NPU / AMD (DirectML)":
+            eng_val = "NPU / AMD (DirectML)"
+        
+        self.dropdown_engine.configure(values=t["opt_compute_engine"])
+        self.compute_engine.set(ENGINE_MAP[lang][eng_val])
+
+        self.lbl_umodel.configure(text=t["lbl_upscale_model"])
+        self.lbl_multiplier.configure(text=t["lbl_upscale_multiplier"])
+        self.entry_multiplier.configure(placeholder_text=t["placeholder_multiplier"])
+        
+        self.lbl_tile.configure(text=t["lbl_tile_size"])
+        curr_tile = self.tile_size.get()
+        tile_key = "256"
+        if "128" in curr_tile:
+            tile_key = "128"
+        elif "512" in curr_tile:
+            tile_key = "512"
+        self.dropdown_tile.configure(values=t["opt_tile_size"])
+        self.tile_size.set(TILE_MAP[lang][tile_key])
+
+        self.lbl_face.configure(text=t["lbl_face_fix"])
+        self.checkbox_limit_size.configure(text=t["lbl_limit_file_size"])
+        
+        if self.processing:
+            self.start_btn.configure(text=t["btn_working"])
+        else:
+            self.start_btn.configure(text=t["btn_start_action"])
+
+        self.log_card.update_title_and_subtitle(t["card_activity_log_title"], t["card_activity_log_sub"])
+        
+        if hasattr(self, "clear_log_btn") and self.clear_log_btn:
+            self.clear_log_btn.configure(text=t["btn_clear_log"])
+
+        # 4. Settings View
+        self.sett_title.configure(text=t["settings_title"])
+        self.settings_card.update_title_and_subtitle(t["card_provider_settings_title"])
+        self.lbl_platform.configure(text=t["lbl_platform"])
+        self.lbl_key.configure(text=t["lbl_api_key"])
+        self.entry_key.configure(placeholder_text=t["placeholder_api_key"])
+
+        self.model_card.update_title_and_subtitle(t["card_model_config_title"])
+        self.lbl_model.configure(text=t["lbl_model"])
+        self.lbl_custom_model.configure(text=t["lbl_custom_model"])
+        self.entry_custom_model.configure(placeholder_text=t["placeholder_custom_model"])
+        
+        if hasattr(self, "lang_card") and self.lang_card:
+            self.lang_card.update_title_and_subtitle(t["card_app_settings_title"])
+        if hasattr(self, "lbl_language") and self.lbl_language:
+            self.lbl_language.configure(text=t["lbl_language"])
+
+        self.update_model_dropdown_list()
+
+        # 5. Market Trends View
+        self.p_trends_title.configure(text=t["trends_title"])
+        self.trends_controls_card.update_title_and_subtitle(t["card_scanner_controls_title"])
+        
+        if self.running_trends:
+            self.photo_start_btn.configure(text=t["btn_working"])
+        else:
+            self.photo_start_btn.configure(text=t["btn_scan_market"])
+
+        self.photo_export_btn.configure(text=t["btn_export_trends"])
+        self.trends_data_card.update_title_and_subtitle(t["card_trends_data_title"])
+        
+        self.tree.heading("platform", text=t["tree_col_platform"])
+        self.tree.heading("phrase", text=t["tree_col_phrase"])
+        self.trends_empty_hint.configure(text=t["trends_empty_hint"])
+
+        # 6. Help & About View
+        self.about_title.configure(text=t["about_title"])
+        self.card_models.update_title_and_subtitle(t["card_models_title"], t["card_models_sub"])
+        self.lbl_models_desc.configure(text=t["about_models_desc"])
+
+        self.card_settings.update_title_and_subtitle(t["card_settings_title"], t["card_settings_sub"])
+        self.lbl_settings_desc.configure(text=t["about_settings_desc"])
+
+        self.card_formats.update_title_and_subtitle(t["card_formats_title"], t["card_formats_sub"])
+        self.lbl_formats_desc.configure(text=t["about_formats_desc"])
+
+        self.card_app.update_title_and_subtitle(t["card_app_title"], t["card_app_sub"])
+        
+        self.lbl_app_info.configure(text=(
+            f"{t['about_app_name']}: MicrostockForge – {'Automation Engine' if lang == 'English' else 'Automatizační nástroj'}\n"
+            f"{t['about_app_version']}: {APP_VERSION}\n"
+            f"{t['about_app_author']}: {APP_AUTHOR}\n"
+            f"{t['about_app_face']}: GFPGAN v1.4 (Clean Arch)\n"
+            f"{t['about_app_meta']}: pyexiv2 (EXIF, IPTC, XMP standard)\n"
+            f"{t['about_app_env']}: Python {sys.version.split()[0]} | CTk {ctk.__version__}"
+        ))
+
+    def load_config(self):
+        if CONFIG_FILE.exists():
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f) 
+                    self.language.set(data.get("language", "English"))
+                    self.ai_provider.set(data.get("ai_provider", "Google Gemini")) 
+                    self.api_key.set(data.get("api_key", "")) 
+                    self.model_name.set( 
+                        data.get("model_name", "gemini-3.1-flash-lite-preview") 
+                    ) 
+                    self.custom_model_name.set(data.get("custom_model_name", "")) 
+                    folder_candidate = data.get("selected_folder", "")
+                    if folder_candidate and os.path.isdir(folder_candidate):
+                        self.selected_folder.set(folder_candidate)
+                    else:
+                        self.selected_folder.set("")
+                    self.compute_engine.set(data.get("compute_engine", "Auto")) 
+                    self.upscale_model.set(data.get("upscale_model", "RealESRGAN_x4plus")) 
+                    self.upscale_multiplier.set(data.get("upscale_multiplier", "2x")) 
+                    self.tile_size.set(data.get("tile_size", "Medium Memory (Tile 256)")) 
+                    self.face_fix_weight.set(data.get("face_fix_weight", 0.97)) 
+                    self.limit_file_size.set(data.get("limit_file_size", True))
+            except (OSError, json.JSONDecodeError, KeyError): 
+                pass 
+
+    def save_config(self, *args): 
+        data = { 
+            "language": self.language.get(),
+            "ai_provider": self.ai_provider.get(), 
+            "api_key": self.api_key.get(), 
+            "model_name": self.model_name.get(), 
+            "custom_model_name": self.custom_model_name.get(), 
+            "selected_folder": self.selected_folder.get(), 
+            "compute_engine": self.compute_engine.get(), 
+            "upscale_model": self.upscale_model.get(), 
+            "upscale_multiplier": self.upscale_multiplier.get(), 
+            "tile_size": self.tile_size.get(), 
+            "face_fix_weight": self.face_fix_weight.get(), 
+            "limit_file_size": self.limit_file_size.get(), 
+        } 
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except OSError:
+            pass
+
+    def collect_image_files(self, folder):
+        try:
+            return sorted(
+                p for p in Path(folder).iterdir()
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+            )
+        except OSError as ex:
+            self.log(f"[!] Cannot read folder: {ex}")
+            return [] 
+ 
+    def start_processing_thread(self): 
+        if self.processing: 
+            return 
+        if not self.selected_folder.get() or not os.path.exists( 
+            self.selected_folder.get() 
+        ): 
+            self.log(f"[!] {self.t('msg_error_folder')}") 
+            return 
+        if self.current_mode in ["2", "3"] and not self.api_key.get(): 
+            self.log(f"[!] {self.t('msg_error_apikey')}") 
+            return 
+ 
+        self.processing = True 
+        self.set_status(self.t("status_processing"), ("#fdebd0", "#4a3b1e")) 
+        self.run_on_ui(lambda: self.start_btn.configure( 
+            state="disabled", text=self.t("btn_working"), fg_color="gray" 
+        )) 
+        threading.Thread(target=self.process_worker, daemon=True).start() 
+ 
+    def process_worker(self): 
+        mode = self.current_mode 
+        folder = self.selected_folder.get() 
+ 
+        final_model = self.model_name.get() 
+        if final_model in ["Custom model...", "Vlastní model..."]: 
+            final_model = self.custom_model_name.get().strip() 
+            if not final_model: 
+                self.log(f"[!] {self.t('msg_error_custom_model')}") 
+                self.reset_ui() 
+                return 
+ 
+        self.log( 
+            f">> {'Active profile' if self.language.get() == 'English' else 'Aktivní profil'}: "
+            f"[{self.ai_provider.get()}] -> {'Module' if self.language.get() == 'English' else 'Model'} [{final_model}]" 
+        ) 
+ 
+        upsampler, face_enhancer = (None, None) 
+        if mode in ["1", "3"]: 
+            selected_engine = self.compute_engine.get() 
+            target_device = "cpu" 
+            use_half = False 
+ 
+            if selected_engine == "Auto": 
+                if torch.cuda.is_available(): 
+                    target_device = "cuda" 
+                    use_half = True 
+                elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available(): 
+                    target_device = "mps" 
+                    use_half = False 
+                else: 
+                    target_device = "cpu" 
+            elif selected_engine == "CUDA (Nvidia GPU)": 
+                target_device = "cuda" 
+                use_half = True 
+            elif selected_engine == "MPS (Apple)": 
+                if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                    target_device = "mps" 
+                    use_half = False 
+                else:
+                    self.log("[!] MPS (Apple Silicon) is not available on this system. Falling back to Auto...")
+                    if torch.cuda.is_available():
+                        target_device = "cuda"
+                        use_half = True
+                    else:
+                        target_device = "cpu"
+                        use_half = False 
+            elif selected_engine == "CPU": 
+                target_device = "cpu" 
+                use_half = False 
+            elif selected_engine == "NPU / AMD (DirectML)": 
+                try: 
+                    import torch_directml 
+                    target_device = torch_directml.device() 
+                    use_half = False 
+                except ImportError: 
+                    self.log("[!] torch-directml module is not installed. For NPU support, enter in terminal: pip install torch-directml") 
+                    self.log("[!] Falling back to CPU...") 
+                    target_device = "cpu" 
+                    use_half = False 
+ 
+            self.log(f">> Starting AI engines on unit: {target_device}...") 
+            try: 
+                selected_model = self.upscale_model.get() 
+                current_scale = 4
+                 
+                if selected_model == "RealESRGAN_x2plus":
+                    current_scale = 2
+                    model_architecture = RRDBNet( 
+                        num_in_ch=3, 
+                        num_out_ch=3, 
+                        num_feat=64, 
+                        num_block=23, 
+                        num_grow_ch=32, 
+                        scale=2, 
+                    ) 
+                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
+                elif selected_model == "RealESRNet_x4plus":
+                    current_scale = 4
+                    model_architecture = RRDBNet( 
+                        num_in_ch=3, 
+                        num_out_ch=3, 
+                        num_feat=64, 
+                        num_block=23, 
+                        num_grow_ch=32, 
+                        scale=4, 
+                    ) 
+                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.1/RealESRNet_x4plus.pth"
+                elif selected_model in ["realesr-general-x4v3", "realesr-general-wdn-x4v3"]: 
+                    current_scale = 4
+                    model_architecture = SRVGGNetCompact( 
+                        num_in_ch=3,  
+                        num_out_ch=3,  
+                        num_feat=64,  
+                        num_conv=32,  
+                        upscale=4,  
+                        act_type='prelu' 
+                    ) 
+                    if selected_model == "realesr-general-wdn-x4v3":
+                        upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth"
+                    else:
+                        upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth" 
+                elif selected_model == "RealESRGAN_x4plus_anime_6B": 
+                    current_scale = 4
+                    model_architecture = RRDBNet( 
+                        num_in_ch=3,  
+                        num_out_ch=3,  
+                        num_feat=64,  
+                        num_block=6,  
+                        num_grow_ch=32,  
+                        scale=4 
+                    ) 
+                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth" 
+                else: # Default: RealESRGAN_x4plus 
+                    current_scale = 4
+                    model_architecture = RRDBNet( 
+                        num_in_ch=3, 
+                        num_out_ch=3, 
+                        num_feat=64, 
+                        num_block=23, 
+                        num_grow_ch=32, 
+                        scale=4, 
+                    ) 
+                    upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth" 
+ 
+                selected_tile = self.tile_size.get() 
+                if "128" in selected_tile: 
+                    tile_val = 128 
+                elif "512" in selected_tile: 
+                    tile_val = 512 
+                else: 
+                    tile_val = 256 
+  
+                upsampler = RealESRGANer( 
+                    scale=current_scale, 
+                    model_path=upscale_model_path, 
+                    model=model_architecture, 
+                    tile=tile_val, 
+                    tile_pad=10, 
+                    pre_pad=0, 
+                    half=use_half, 
+                    device=target_device, 
+                ) 
+                face_enhancer = GFPGANer( 
+                    model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth", 
+                    upscale=1, 
+                    arch="clean", 
+                    channel_multiplier=2, 
+                    device=target_device, 
+                ) 
+                self.log(self.t("log_engines_ready").format(target_device)) 
+            except Exception as ex: 
+                self.log(self.t("log_engines_failed").format(target_device, ex)) 
+                self.reset_ui() 
+                return 
+ 
+        try: 
+            multiplier_val = float(self.upscale_multiplier.get().replace("x", "")) 
+        except ValueError: 
+            multiplier_val = 2.0 
+ 
+        files = self.collect_image_files(folder) 
+        total_files = len(files) 
+        self.total_files = total_files
+        if total_files == 0: 
+            self.log("[!] " + ("No supported image files found in the selected folder." if self.language.get() == "English" else "Ve vybrané složce nebyly nalezeny žádné podporované soubory obrázků.")) 
+            self.reset_ui() 
+            return 
+ 
+        self.log(self.t("log_found_images").format(total_files)) 
+        for i, f_path in enumerate(files): 
+            try:
+                self.current_base_progress = i / total_files 
+                self.log(f"\n[{i+1}/{total_files}] {self.t('log_file_start')}{f_path.name}") 
+                self.set_progress(self.current_base_progress) 
+ 
+                current_file = self.gui_process_image_ai( 
+                    f_path, mode in ["1", "3"], upsampler, face_enhancer, multiplier_val 
+                ) 
+ 
+                if mode in ["2", "3"]: 
+                    self.log(self.t("log_gen_tags").format(self.ai_provider.get())) 
+                    raw_ai = self.gui_analyze_image_core( 
+                        current_file, 
+                        self.ai_provider.get(), 
+                        self.api_key.get(), 
+                        final_model, 
+                    ) 
+                    if raw_ai: 
+                        self.gui_write_metadata(current_file, raw_ai) 
+                    else: 
+                        self.log(self.t("log_tags_invalid")) 
+            except Exception as loop_ex:
+                self.log(f"[!] Error processing file {f_path.name}: {loop_ex}")
+                torch.cuda.empty_cache()
+ 
+        self.set_progress(1) 
+        self.log( 
+            "\n" 
+            + "=" * 40 
+            + "\n[COMPLETED] All files successfully processed!\n" 
+            + "=" * 40 
+        ) 
+        self.reset_ui(success=True) 
+        
+    def load_image_path(self, file_path):
+        suffix = Path(file_path).suffix.lower()
+        if suffix in [".cr2", ".nef", ".arw", ".dng", ".orf", ".rw2", ".pef", ".raf", ".crw", ".erf", ".kdc", ".mrw", ".sr2", ".srf"]:
+            if rawpy is None:
+                raise RuntimeError("rawpy library is not installed. Run 'pip install rawpy' to support RAW files.")
+            with rawpy.imread(str(file_path)) as raw:
+                rgb_data = raw.postprocess(use_camera_wb=True)
+                return Image.fromarray(rgb_data)
+        else:
+            return Image.open(file_path)
+
+    def gui_process_image_ai(self, file_path, use_upscale, upsampler, face_enhancer, upscale_multiplier=2.0): 
+        name_stem = re.sub( 
+            r"[^a-zA-Z0-9._-]", "_", os.path.splitext(file_path.name)[0] 
+        ).strip("_") 
+        
+        # Save output JPG to a subfolder named "JPG" to separate it from RAW/HEIF/TIFF originals
+        jpg_dir = file_path.parent / "JPG"
+        jpg_dir.mkdir(exist_ok=True)
+        new_jpg_path = jpg_dir / f"{name_stem}.jpg"
+        
+        e, i, x = None, None, None 
+        try: 
+            with pyexiv2.Image(str(file_path)) as src: 
+                e, i, x = src.read_exif(), src.read_iptc(), src.read_xmp() 
+        except (OSError, RuntimeError):
+            pass
+
+        try:
+            with self.load_image_path(file_path) as img:
+                img_rgb = img.convert("RGB") 
+                if use_upscale: 
+                    current_weight = self.face_fix_weight.get() 
+                    self.log( 
+                        f"   [Fidelity {int(current_weight*100)}%] Upscaling resolution ({upscale_multiplier}x) and fixing faces..." 
+                    ) 
+                    
+                    # 1. Run upscaling with error handling for CUDA Out of Memory
+                    try:
+                        output, _ = upsampler.enhance(np.array(img_rgb), outscale=upscale_multiplier) 
+                    except Exception as upscale_err:
+                        if "out of memory" in str(upscale_err).lower():
+                            torch.cuda.empty_cache()
+                            self.log("   [!] CUDA Out of Memory during Upscaling. Re-raising to handle gracefully.")
+                        raise upscale_err
+
+                    # 2. Run face restoration with fallback to CPU if CUDA runs out of memory
+                    if face_enhancer is not None:
+                        try:
+                            _, _, output = face_enhancer.enhance( 
+                                output, 
+                                has_aligned=False, 
+                                only_center_face=False, 
+                                paste_back=True, 
+                                weight=current_weight, 
+                            ) 
+                        except Exception as face_err:
+                            torch.cuda.empty_cache()
+                            if "out of memory" in str(face_err).lower():
+                                self.log("   [!] CUDA Out of Memory during Face Fix. Retrying Face Fix on CPU...")
+                                try:
+                                    cpu_face_enhancer = GFPGANer( 
+                                        model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth", 
+                                        upscale=1, 
+                                        arch="clean", 
+                                        channel_multiplier=2, 
+                                        device="cpu", 
+                                    ) 
+                                    _, _, output = cpu_face_enhancer.enhance( 
+                                        output, 
+                                        has_aligned=False, 
+                                        only_center_face=False, 
+                                        paste_back=True, 
+                                        weight=current_weight, 
+                                    ) 
+                                    self.log("   [OK] Face Fix successfully completed on CPU.")
+                                except Exception as cpu_ex:
+                                    self.log(f"   [!] CPU Face Fix failed: {cpu_ex}. Saving upscaled image without Face Fix.")
+                            else:
+                                self.log(f"   [!] Face Fix failed: {face_err}. Saving upscaled image without Face Fix.")
+                    
+                    img_final = Image.fromarray(output) 
+                else: 
+                    img_final = img_rgb 
+            
+                img_final.save(new_jpg_path, "JPEG", quality=100, subsampling=0) 
+                
+                # Check for 46MB limit if checked
+                if self.limit_file_size.get() and os.path.exists(new_jpg_path):
+                    max_size_bytes = 46 * 1024 * 1024
+                    file_size = os.path.getsize(new_jpg_path)
+                    if file_size > max_size_bytes:
+                        self.log(f"   [!] File size ({file_size / (1024*1024):.2f} MB) exceeds 46MB limit. Starting quality optimization...")
+                        
+                        optimized = False
+                        # Step 1: Iteratively reduce quality from 99% to 80% while keeping subsampling=0 (maximum color details)
+                        for q in range(99, 79, -1):
+                            img_final.save(new_jpg_path, "JPEG", quality=q, subsampling=0)
+                            new_size = os.path.getsize(new_jpg_path)
+                            if new_size <= max_size_bytes:
+                                self.log(f"   [OK] Optimized to quality {q}% (new size: {new_size / (1024*1024):.2f} MB)")
+                                optimized = True
+                                break
+                        
+                        # Step 2: If still too large, try standard chroma subsampling
+                        if not optimized:
+                            self.log("   [!] Still exceeds 46MB with subsampling=0. Enabling chroma subsampling...")
+                            for q in range(95, 79, -1):
+                                img_final.save(new_jpg_path, "JPEG", quality=q)
+                                new_size = os.path.getsize(new_jpg_path)
+                                if new_size <= max_size_bytes:
+                                    self.log(f"   [OK] Optimized to quality {q}% with chroma subsampling (new size: {new_size / (1024*1024):.2f} MB)")
+                                    optimized = True
+                                    break
+                                    
+                        if not optimized:
+                            self.log("   [!] Could not compress below 46MB with quality >= 80%. Saving at quality 80%.") 
+        except Exception as load_ex:
+            self.log(f"   [!] Failed to load or process image file: {load_ex}")
+            raise load_ex
+ 
+        try: 
+            with pyexiv2.Image(str(new_jpg_path)) as dst: 
+                if e: 
+                    dst.modify_exif(e) 
+                if i: 
+                    dst.modify_iptc(i) 
+                if x: 
+                    dst.modify_xmp(x) 
+        except (OSError, RuntimeError):
+            pass
+
+        # Only preserve RAW, HEIF, and TIFF files.
+        # Delete original JPG, JPEG, WebP, PNG, and BMP files if successfully converted/written to a different JPG path.
+        to_delete_exts = [".jpg", ".jpeg", ".png", ".webp", ".bmp"]
+        if file_path.suffix.lower() in to_delete_exts and file_path != new_jpg_path: 
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+        return new_jpg_path 
+ 
+    def gui_analyze_image_core(self, image_path, provider, api_key, model): 
+        try: 
+            with Image.open(image_path) as img:
+                img_rgb = img.convert("RGB") 
+                img_rgb.thumbnail((1024, 1024)) 
+                buffer = io.BytesIO() 
+                img_rgb.save(buffer, format="JPEG", quality=85) 
+                img_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8") 
+        except Exception as ex: 
+            self.log( 
+                f"   [!] Image processing for API transmission failed: {ex}" 
+            ) 
+            return None 
+ 
+        prompt = ( 
+            "Analyze this image as an expert stock contributor. Use professional English. " 
+            "Format: Title: [max 70 chars] Description: [max 250 chars] Keywords: [50 keywords]" 
+        ) 
+ 
+        if provider == "Google Gemini": 
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}" 
+            payload = { 
+                "contents": [ 
+                    { 
+                        "parts": [ 
+                            {"text": prompt}, 
+                            { 
+                                "inline_data": { 
+                                    "mime_type": "image/jpeg", 
+                                    "data": img_base64, 
+                                } 
+                            }, 
+                        ] 
+                    } 
+                ] 
+            } 
+            for attempt in range(5): 
+                try: 
+                    response = requests.post(endpoint, json=payload, timeout=40) 
+                    if response.status_code == 200: 
+                        data = response.json() 
+                        candidates = data.get("candidates") or [] 
+                        if candidates: 
+                            parts = candidates[0].get("content", {}).get("parts") or [] 
+                            if parts and "text" in parts[0]: 
+                                return parts[0]["text"] 
+                        self.log("   [!] Gemini returned an empty response.") 
+                        return None 
+                    
+                    if response.status_code == 429:
+                        self.log(
+                            f"   [!] Gemini Rate Limit (429) reached (attempt {attempt + 1}/5). "
+                            "Sleeping 20 seconds to cool down..."
+                        )
+                        time.sleep(20)
+                    else:
+                        self.log(
+                            f"   [!] Gemini API error {response.status_code} (attempt {attempt + 1}/5): " 
+                            f"{response.text[:200]}" 
+                        ) 
+                        time.sleep(5) 
+                except (requests.RequestException, KeyError, IndexError, ValueError) as ex: 
+                    self.log(f"   [!] Gemini request failed (attempt {attempt + 1}/5): {ex}") 
+                    time.sleep(5) 
+        else: 
+            endpoint = "https://api.openai.com/v1/chat/completions" 
+            headers = { 
+                "Authorization": f"Bearer {api_key}", 
+                "Content-Type": "application/json", 
+            } 
+            payload = { 
+                "model": model, 
+                "messages": [ 
+                    { 
+                        "role": "user", 
+                        "content": [ 
+                            {"type": "text", "text": prompt}, 
+                            { 
+                                "type": "image_url", 
+                                "image_url": { 
+                                    "url": f"data:image/jpeg;base64,{img_base64}" 
+                                }, 
+                            }, 
+                        ], 
+                    } 
+                ], 
+                "max_tokens": 500, 
+            } 
+            for attempt in range(5): 
+                try: 
+                    response = requests.post( 
+                        endpoint, headers=headers, json=payload, timeout=40 
+                    ) 
+                    if response.status_code == 200: 
+                        data = response.json() 
+                        choices = data.get("choices") or [] 
+                        if choices: 
+                            content = choices[0].get("message", {}).get("content") 
+                            if content: 
+                                return content 
+                        self.log("   [!] OpenAI returned an empty response.") 
+                        return None 
+                    
+                    if response.status_code == 429:
+                        self.log(
+                            f"   [!] OpenAI Rate Limit (429) reached (attempt {attempt + 1}/5). "
+                            "Sleeping 20 seconds to cool down..."
+                        )
+                        time.sleep(20)
+                    else:
+                        self.log(
+                            f"   [!] OpenAI API error {response.status_code} (attempt {attempt + 1}/5): " 
+                            f"{response.text[:200]}" 
+                        ) 
+                        time.sleep(5) 
+                except (requests.RequestException, KeyError, IndexError, ValueError) as ex: 
+                    self.log(f"   [!] OpenAI request failed (attempt {attempt + 1}/5): {ex}") 
+                    time.sleep(5) 
+        return None 
+
+    def _parse_metadata_field(self, label, raw_data, default=""): 
+        match = re.search(rf"{label}:\s*(.*?)(?=\n[A-Za-z]+:|\Z)", raw_data, re.I | re.S) 
+        return match.group(1).strip() if match else default 
+ 
+    def gui_write_metadata(self, image_path, raw_data): 
+        try: 
+            t = self._parse_metadata_field("Title", raw_data, "Untitled")[:70] 
+            d = self._parse_metadata_field("Description", raw_data, "")[:250] 
+            keywords_raw = self._parse_metadata_field("Keywords", raw_data, "")
+            k = re.split(r"[,;\n]+", keywords_raw)
+            k = [kw.strip() for kw in k if kw.strip()] 
+            if not k: 
+                self.log("   [!] No keywords found in AI response — metadata skipped.") 
+                return 
+            with pyexiv2.Image(str(image_path)) as img: 
+                keyword_list = [kw.strip() for kw in k][:50] 
+                img.modify_exif( 
+                    { 
+                        "Exif.Image.XPTitle": t, 
+                        "Exif.Image.XPComment": d, 
+                        "Exif.Image.XPKeywords": ", ".join(keyword_list), 
+                    } 
+                ) 
+                img.modify_iptc( 
+                    { 
+                        "Iptc.Application2.ObjectName": t[:64], 
+                        "Iptc.Application2.Caption": d, 
+                        "Iptc.Application2.Keywords": keyword_list, 
+                    } 
+                ) 
+                img.modify_xmp( 
+                    { 
+                        "Xmp.dc.title": t, 
+                        "Xmp.dc.description": d, 
+                        "Xmp.dc.subject": keyword_list, 
+                    } 
+                ) 
+                self.log("   [OK] Metadata written via exiv2.") 
+        except Exception as ex: 
+            self.log(f"   [!] exiv2 subsystem error: {ex}") 
+ 
+    def reset_ui(self, success=False): 
+        mode_status = { 
+            "1": ("Upscale mode", ("#d5e8f7", "#1e3a5f")), 
+            "2": ("Metadata mode", ("#e8dff5", "#2d2440")), 
+            "3": ("Complete mode", ("#d5f0e0", "#1e3d2f")), 
+        } 
+
+        def _do(): 
+            self.processing = False 
+            self.start_btn.configure( 
+                state="normal", text="START ACTION", fg_color=ACCENT_GREEN 
+            ) 
+            if success: 
+                self.status_badge.configure(text="Done", fg_color=("#d5f5e3", "#1e4d33")) 
+            elif self.current_mode in mode_status: 
+                text, color = mode_status[self.current_mode] 
+                self.status_badge.configure(text=text, fg_color=color) 
+            else: 
+                self.status_badge.configure(text="Ready", fg_color=("gray85", "gray25")) 
+        self.run_on_ui(_do) 
+ 
+    def start_photo_trends_thread(self): 
+        if self.processing: 
+            return 
+        if not self.api_key.get(): 
+            messagebox.showerror( 
+                "Error", "Missing API key in SETTINGS section." 
+            ) 
+            return 
+ 
+        self.processing = True 
+        self.running_trends = True 
+        self.set_status("Scanning trends..." if self.language.get() == "English" else "Skenuji trendy...", ("#d5e3f7", "#1a2f4a")) 
+        self.run_on_ui(lambda: self.photo_start_btn.configure(state="disabled", text=self.t("btn_working"))) 
+        self.set_photo_progress(0.1) 
+ 
+        def _clear_table(): 
+            for item in self.tree.get_children(): 
+                self.tree.delete(item) 
+            self.trends_empty_hint.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.run_on_ui(_clear_table) 
+ 
+        threading.Thread(target=self.photo_trends_worker, daemon=True).start() 
+ 
+    def photo_trends_worker(self): 
+        api_key = self.api_key.get() 
+        final_model = self.model_name.get() 
+        if final_model in ["Custom model...", "Vlastní model..."]: 
+            final_model = self.custom_model_name.get().strip() 
+            if not final_model: 
+                self.run_on_ui(lambda: messagebox.showerror(
+                    "Error" if self.language.get() == "English" else "Chyba",
+                    self.t("msg_error_custom_model")
+                ))
+                self.processing = False
+                self.running_trends = False
+                self.run_on_ui(lambda: self.photo_start_btn.configure(state="normal", text=self.t("btn_scan_market")))
+                self.set_status(self.t("status_trends"), ("#d5e3f7", "#1a2f4a"))
+                return
+
+        prompt = (
+            "You are a professional microstock data parsing assistant. Your task is to generate an accurate, " 
+            "commercially valid list of trending search phrases exactly matching the published intelligence from " 
+            "official agency source trends pages for 2026.\n\n" 
+            "MANDATORY HISTORICAL AND LIVE SOURCING TO ARRANGE:\n" 
+            "- Shutterstock: Fetch the current high-growth search tags and keyword phrases from https://www.shutterstock.com/trends\n" 
+            "- Dreamstime: Fetch the trending search keywords from https://www.dreamstime.com/popular-searches and the official https://www.dreamstime.com/newsletter-trends database\n" 
+            "- iStock / Getty: Fetch the data matching insights from https://www.istockphoto.com/cs/visual-gps/insights\n" 
+            "- Adobe Stock, Alamy, Freepik, Pond5, 123RF: Extract their official active high-volume keyword tags.\n\n" 
+            "OUTPUT COMPLIANCE AND LANGUAGE:\n" 
+            "Provide exactly 10 distinct hot search phrases or key-terms for each of the following 8 networks: " 
+            "Shutterstock, Adobe Stock, iStock, Alamy, Dreamstime, Freepik, Pond5, 123RF.\n" 
+            "CRITICAL: Translate all generated phrase strings and write them entirely in ENGLISH. " 
+            "Return the data strictly as a single clean valid JSON array of objects. Do NOT use markdown code blocks or any extra text. Only raw JSON string.\n\n" 
+            "JSON structure template:\n" 
+            "[\n" 
+            '  { "platform": "Shutterstock", "phrase": "real current phrase in english" },\n' 
+            '  { "platform": "Shutterstock", "phrase": "another english searched phrase" }\n' 
+            "  ... continue until you have exactly 10 records per platform.\n" 
+            "]" 
+        ) 
+ 
+        if self.ai_provider.get() == "Google Gemini": 
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{final_model}:generateContent?key={api_key}" 
+            payload = {"contents": [{"parts": [{"text": prompt}]}]} 
+        else: 
+            endpoint = "https://api.openai.com/v1/chat/completions" 
+ 
+        json_data = "" 
+        success = False 
+ 
+        for attempt in range(3): 
+            try: 
+                self.set_photo_progress(0.3 + (attempt * 0.1)) 
+                if self.ai_provider.get() == "Google Gemini": 
+                    response = requests.post(endpoint, json=payload, timeout=60) 
+                    if response.status_code == 200: 
+                        data = response.json() 
+                        candidates = data.get("candidates") or [] 
+                        if candidates: 
+                            parts = candidates[0].get("content", {}).get("parts") or [] 
+                            if parts and "text" in parts[0]: 
+                                json_data = parts[0]["text"] 
+                                success = True 
+                                break 
+                    else: 
+                        self.log(f"[!] Trends API error {response.status_code}: {response.text[:200]}") 
+                else: 
+                    headers = { 
+                        "Authorization": f"Bearer {api_key}", 
+                        "Content-Type": "application/json", 
+                    } 
+                    openai_payload = { 
+                        "model": final_model, 
+                        "messages": [{"role": "user", "content": prompt}], 
+                        "temperature": 0.2, 
+                    } 
+                    response = requests.post( 
+                        endpoint, headers=headers, json=openai_payload, timeout=60 
+                    ) 
+                    if response.status_code == 200: 
+                        data = response.json() 
+                        choices = data.get("choices") or [] 
+                        if choices: 
+                            content = choices[0].get("message", {}).get("content") 
+                            if content: 
+                                json_data = content 
+                                success = True 
+                                break 
+                    else: 
+                        self.log(f"[!] Trends API error {response.status_code}: {response.text[:200]}") 
+                time.sleep(3) 
+            except (requests.RequestException, KeyError, IndexError, ValueError) as ex: 
+                self.log(f"[!] Trends request failed (attempt {attempt + 1}/3): {ex}") 
+                time.sleep(3) 
+ 
+        def _populate_table(): 
+            if success and json_data: 
+                self.set_photo_progress(0.8) 
+                try: 
+                    cleaned_json = json_data.strip() 
+                    if cleaned_json.startswith("```"): 
+                        cleaned_json = ( 
+                            cleaned_json.replace("```json", "") 
+                            .replace("```", "") 
+                            .strip() 
+                        ) 
+ 
+                    parsed_rows = json.loads(cleaned_json) 
+                    self.trends_empty_hint.grid_remove()
+                    for row in parsed_rows: 
+                        self.tree.insert( 
+                            "", 
+                            "end", 
+                            values=(row.get("platform", ""), row.get("phrase", "")), 
+                        ) 
+                except (json.JSONDecodeError, TypeError): 
+                    self.tree.insert( 
+                        "", 
+                        "end", 
+                        values=( 
+                            "Data error" if self.language.get() == "English" else "Chyba dat", 
+                            "AI sent invalid format. Try scanning the market again." if self.language.get() == "English" else "AI vrátila neplatný formát. Zkuste skenovat znovu.", 
+                        ), 
+                    ) 
+            elif not success: 
+                self.tree.insert( 
+                    "", 
+                    "end", 
+                    values=(
+                        "API error" if self.language.get() == "English" else "Chyba API", 
+                        "Could not fetch trends. Check API key and model." if self.language.get() == "English" else "Nepodařilo se načíst trendy. Zkontrolujte API klíč a model.",
+                    ), 
+                ) 
+ 
+            self.set_photo_progress(1.0) 
+            self.processing = False 
+            self.running_trends = False 
+            self.photo_start_btn.configure(state="normal", text=self.t("btn_scan_market")) 
+            self.set_status(self.t("status_trends"), ("#d5e3f7", "#1a2f4a")) 
+
+        self.run_on_ui(_populate_table) 
+ 
+    def export_photo_trends_to_txt(self): 
+        items = self.tree.get_children() 
+        if not items: 
+            messagebox.showwarning( 
+                "Warning" if self.language.get() == "English" else "Varování", 
+                "Table is empty. Click SCAN MARKET button first." if self.language.get() == "English" else "Tabulka je prázdná. Nejprve klikněte na tlačítko SKENOVAT TRH.", 
+            ) 
+            return 
+ 
+        target_dir = self.selected_folder.get() 
+        if not target_dir or not os.path.exists(target_dir): 
+            target_dir = filedialog.askdirectory( 
+                title="Choose folder to save trends export" if self.language.get() == "English" else "Vyberte složku pro uložení exportu trendů" 
+            ) 
+            if not target_dir: 
+                return 
+ 
+        txt_path = Path(target_dir) / f"trendy_fotobank_{time.strftime('%Y-%m-%d')}.txt" 
+ 
+        try: 
+            with open(txt_path, "w", encoding="utf-8") as f: 
+                header_text = "LIST OF CURRENT OFFICIAL STOCK TRENDS - Exported: " if self.language.get() == "English" else "SEZNAM AKTUÁLNÍCH OFICIÁLNÍCH TRENDŮ FOTOBANEK - Exportováno: "
+                f.write( 
+                    f"{header_text}{time.strftime('%Y-%m-%d %H:%M:%S')}\n" 
+                ) 
+                f.write("=" * 75 + "\n\n") 
+ 
+                current_platform = "" 
+                for item in items: 
+                    values = self.tree.item(item, "values") 
+                    plat, phrase = values[0], values[1] 
+ 
+                    if plat != current_platform: 
+                        current_platform = plat 
+                        f.write(f"\n--- {current_platform.upper()} ---\n") 
+ 
+                    f.write(f"  • {phrase}\n") 
+ 
+            messagebox.showinfo( 
+                "Export completed" if self.language.get() == "English" else "Export dokončen", 
+                f"Clean text list of trends successfully saved to:\n{txt_path}" if self.language.get() == "English" else f"Čistý textový seznam trendů byl úspěšně uložen do:\n{txt_path}", 
+            ) 
+        except Exception as err: 
+            messagebox.showerror( 
+                "Write error" if self.language.get() == "English" else "Chyba zápisu", 
+                f"Failed to create file on disk: {err}" if self.language.get() == "English" else f"Nepodařilo se vytvořit soubor na disku: {err}", 
+            ) 
+ 
+ 
+ 
+if __name__ == "__main__": 
+    app = FinalStockAIEnhancerApp() 
+    app.mainloop()

@@ -1,0 +1,14 @@
+{
+  "language": "English",
+  "ai_provider": "Google Gemini",
+  "api_key": "",
+  "model_name": "gemini-1.5-flash",
+  "custom_model_name": "",
+  "selected_folder": "",
+  "compute_engine": "Auto",
+  "upscale_model": "RealESRGAN_x2plus",
+  "upscale_multiplier": "1.5x",
+  "tile_size": "Large memory (Tile 512)",
+  "face_fix_weight": 0.83,
+  "limit_file_size": true
+}

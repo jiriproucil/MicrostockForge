@@ -1,0 +1,11 @@
+customtkinter
+numpy
+torch
+pyexiv2
+Pillow
+realesrgan
+basicsr
+gfpgan
+requests
+rawpy
+pillow-heif
