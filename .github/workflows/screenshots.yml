@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: ["main"]
-    paths: ["app.py", "queue_ui.py", "gallery_ui.py", "batch_queue.py", "scripts/capture_screenshots.py", ".github/workflows/screenshots.yml"]
+    paths: ["app.py", "studio_ui.py", "studio_library.py", "gallery_ui.py", "batch_queue.py", "version.py", "scripts/check_studio.py", ".github/workflows/screenshots.yml"]
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Read application version
         id: version
-        run: echo "app=$(sed -n 's/^APP_VERSION = "\([^"]*\)".*/\1/p' app.py)" >> "$GITHUB_OUTPUT"
+        run: echo "app=$(sed -n 's/^APP_VERSION = "\([^"]*\)".*/\1/p' version.py)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -24,12 +24,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth python3-tk
-          python -m pip install customtkinter pillow numpy requests
+          python -m pip install customtkinter pillow 'numpy<2' requests filelock pyexiv2 'scikit-image==0.26.0'
       - name: Test helpers and capture actual interface
         run: |
           python -m unittest discover -s tests -v
-          xvfb-run -a -s "-screen 0 1600x1200x24" python scripts/capture_screenshots.py
+          xvfb-run -a -s "-screen 0 1600x1200x24" python scripts/check_studio.py --preview preview
       - uses: actions/upload-artifact@v4
         with:
           name: MicrostockForge-v${{ steps.version.outputs.app }}-screenshots
-          path: screenshot/
+          path: preview/

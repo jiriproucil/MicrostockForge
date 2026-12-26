@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: ["main"]
-    paths: ["Start.sh", "install_dependencies.py", "requirements.txt", "app.py", "ai_backends.py", "offline_image_generator.py", "microstock_utils.py", "batch_queue.py", "queue_ui.py", "gallery_ui.py", "scripts/check_queue_ui.py", "tests/**", ".github/workflows/linux.yml"]
+    paths: ["Start.sh", "install_dependencies.py", "requirements.txt", "*.py", "scripts/check_studio.py", "tests/**", ".github/workflows/linux.yml"]
 
 permissions:
   contents: read
@@ -31,4 +31,4 @@ jobs:
         run: |
           venv/bin/python -m unittest discover -s tests -v
           xvfb-run -a venv/bin/python -c 'from app import FinalStockAIEnhancerApp; app = FinalStockAIEnhancerApp(); app.update(); app.destroy()'
-          xvfb-run -a venv/bin/python scripts/check_queue_ui.py --language English
+          xvfb-run -a venv/bin/python scripts/check_studio.py

@@ -155,7 +155,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(job.data["folder"], str(moved.resolve()))
         states = job.states()
         self.assertTrue(all(s["done"] and s["output"].is_file() for s in states))
-        self.assertTrue(all(s["output"].parent == moved.resolve() / "JPG" for s in states))
+        self.assertTrue(all(s["output"].parent == moved.resolve() / "JPG-v3" for s in states))
         with patch("batch_queue.write_embedded_metadata"):
             self.assertEqual(len(job.export()), 2)
 
@@ -183,6 +183,7 @@ class BatchTests(unittest.TestCase):
         from PIL import Image
         for file in self.files:
             Image.new("RGB", (32, 24), "blue").save(file)
+        self.job = BatchQueue.create(self.folder, {"mode": "2"}, self.files)
         originals = [file.read_bytes() for file in self.files]
         ids = [i["id"] for i in self.job.data["items"]]
         self.job.edit([ids[0]], "Manual A", "Description A", "first, blue")
@@ -218,44 +219,17 @@ class BatchTests(unittest.TestCase):
             self.job.edit([s["id"] for s in states], "", "", "word")
         self.assertEqual(self.job.snapshot(), before)
 
-    def test_keywords_only_save_preserves_unsaved_editor_fields(self):
-        source = Path(__file__).resolve().parents[1] / "queue_ui.py"
-        cls = next(n for n in ast.parse(source.read_text(encoding="utf-8")).body
-                   if isinstance(n, ast.ClassDef) and n.name == "QueueWindow")
-        methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
-                   and n.name in {"_editor_content", "dirty", "save"}]
-        cls.body = methods
-        cls.bases = []
-        namespace = {}
-        exec(compile(ast.Module(body=[cls], type_ignores=[]), str(source), "exec"), namespace)
-        editor = namespace["QueueWindow"]()
+    def test_bulk_keyword_edit_keeps_distinct_existing_titles_and_descriptions(self):
+        from studio_library import edit_fields
         states = self.completed()
-        editor.job = self.job
-        editor.app = SimpleNamespace(processing=False)
-        editor.exporting = False
-        editor.tree = Mock()
-        editor.tree.selection.return_value = [s["id"] for s in states]
-        editor.title_field, editor.description, editor.keywords = Mock(), Mock(), Mock()
-        editor.title_field.get.return_value = "Original title"
-        editor.description.get.return_value = "Description"
-        editor.keywords.get.return_value = "first\nsecond"
-        editor.notice = Mock()
-        editor.tr = lambda en, cs: en
-        editor.error = Mock(side_effect=AssertionError("Unexpected save error"))
-        editor.dirty = False
-        editor.title_field.get.return_value = "Unsaved title"
-        editor.description.get.return_value = "Unsaved description"
-        editor.keywords.get.return_value = "new, keywords"
-        editor.save(keywords_only=True)
-        self.assertTrue(editor.dirty)
-        for item in BatchQueue.load(self.job.path).data["items"]:
-            self.assertEqual(item["metadata"]["title"], "Original title")
-            self.assertEqual(item["metadata"]["description"], "Description")
-            self.assertEqual(item["metadata"]["keywords"], ["new", "keywords"])
-        # Reverting only the unsaved fields leaves a clean editor.
-        editor.title_field.get.return_value = "Original title"
-        editor.description.get.return_value = "Description"
-        self.assertFalse(editor.dirty)
+        ids = [item["id"] for item in states]
+        edit_fields(self.job, {ids[0]}, {"title": "First", "description": "A"})
+        edit_fields(self.job, {ids[1]}, {"title": "Second", "description": "B"})
+        edit_fields(self.job, set(ids), {"keywords": "new, keywords"})
+        items = BatchQueue.load(self.job.path).data["items"]
+        self.assertEqual([(i["metadata"]["title"], i["metadata"]["description"]) for i in items],
+                         [("First", "A"), ("Second", "B")])
+        self.assertTrue(all(i["metadata"]["keywords"] == ["new", "keywords"] for i in items))
 
     def test_export_uses_reviewed_values_and_does_not_overwrite_old_csv(self):
         states = self.completed()
@@ -274,7 +248,7 @@ class BatchTests(unittest.TestCase):
         with patch("batch_queue.write_embedded_metadata", side_effect=OSError("locked")):
             with self.assertRaises(OSError):
                 self.job.export()
-        self.assertEqual(list((self.folder / "JPG").glob("*.csv")), [])
+        self.assertEqual(list((self.folder / "JPG-v3").glob("*.csv")), [])
         self.assertEqual(self.job.data["items"][0]["error"], "locked")
         self.assertIsNotNone(self.job.data["items"][0]["metadata"])
 
@@ -495,7 +469,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(BatchQueue.latest(self.folder, mode="2"), self.job.path)
         self.assertEqual(BatchQueue.latest(self.folder, mode="3"), complete.path)
         self.assertIsNone(BatchQueue.latest(self.folder, mode="1"))
-        (self.folder / ".microstockforge" / "broken.json").write_text("not json")
+        (self.folder / ".microstockforge-v3" / "broken.json").write_text("not json")
         self.assertEqual(BatchQueue.latest(self.folder, mode="3"), complete.path)
 
     def test_gallery_recovers_two_of_four_legacy_descriptions_across_modes(self):

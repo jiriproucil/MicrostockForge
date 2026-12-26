@@ -1,5 +1,5 @@
 {
-  "language": "English",
+  "language": "Čeština",
   "ai_provider": "Google Gemini",
   "api_key": "",
   "google_api_key": "",
@@ -35,7 +35,7 @@
   "complete_create_prompt": "",
   "complete_upscale_enabled": true,
   "complete_upscale_mode": "Offline",
-  "complete_upscale_model": "RealESRGAN_x4plus",
+  "complete_upscale_model": "RealESRGAN_x2plus",
   "complete_metadata_enabled": true,
   "complete_metadata_mode": "Online",
   "complete_metadata_model": "Google Gemini | gemini-3.5-flash-lite"

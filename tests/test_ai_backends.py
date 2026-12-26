@@ -46,8 +46,9 @@ class BackendProfilesTests(unittest.TestCase):
 
     def test_app_exposes_direct_backend_switches_and_complete_custom_metadata(self):
         source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
-        self.assertIn("self.upscale_backend_work_card", source)
-        self.assertIn("self.metadata_backend_work_card", source)
+        drawer = (Path(__file__).resolve().parents[1] / "studio_ui.py").read_text(encoding="utf-8")
+        self.assertIn("app.complete_upscale_mode, app.complete_upscale_model", drawer)
+        self.assertIn("app.complete_metadata_mode, app.complete_metadata_model", drawer)
         self.assertIn('"Google Gemini | Custom model..."', source)
         self.assertIn('final_model = options["custom_model"]', source)
         self.assertEqual(source.count('"menu_generate": " 🎨 AI GENERATE IMAGE"'), 2)

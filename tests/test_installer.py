@@ -8,7 +8,7 @@ class InstallerTests(unittest.TestCase):
     def test_supported_python_range_is_explicit(self):
         self.assertEqual(install_dependencies.MIN_PYTHON, (3, 10))
         self.assertEqual(install_dependencies.MAX_PYTHON, (3, 13))
-        self.assertEqual(install_dependencies.READY_MARKER.name, ".microstockforge-2.1-platforms-ready")
+        self.assertEqual(install_dependencies.READY_MARKER.name, ".microstockforge-3-runtime-ready")
 
     def test_requirements_guard_known_compatibility_boundaries(self):
         requirements = install_dependencies.REQUIREMENTS.read_text(encoding="utf-8")
@@ -19,7 +19,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("sentencepiece>=0.2", requirements)
 
     def test_python_312_distutils_bridge_is_loaded_before_legacy_ai_libraries(self):
-        app_source = (install_dependencies.APP_DIR / "app.py").read_text(encoding="utf-8")
+        app_source = (install_dependencies.APP_DIR / "upscale_runtime.py").read_text(encoding="utf-8")
         installer_source = (install_dependencies.APP_DIR / "install_dependencies.py").read_text(encoding="utf-8")
         self.assertLess(app_source.index("import setuptools"), app_source.index("from realesrgan import"))
         self.assertIn("import setuptools", installer_source)

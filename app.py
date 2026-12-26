@@ -1,31 +1,14 @@
 import os 
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+if os.name != "nt":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-# --- Python 3.12+ and OS Compatibility Hotfixes ---
-try:
-    import setuptools  # Provides distutils compatibility for Python 3.12+
-except ImportError:
-    pass
-
-import collections
-import collections.abc
-for type_name in ['Container', 'Iterable', 'Mapping', 'MutableMapping', 'Callable', 'Set']:
-    if not hasattr(collections, type_name):
-        setattr(collections, type_name, getattr(collections.abc, type_name))
-
-import sys
-try:
-    from torchvision.transforms import functional
-    sys.modules["torchvision.transforms.functional_tensor"] = functional
-except ImportError:
-    pass
-# ------------------------------------------------
 import time 
 import base64 
 import math
 import requests 
 import io 
+import gc
 import re 
 import shutil
 import tempfile
@@ -38,19 +21,14 @@ import tkinter as tk
 from tkinter import filedialog, ttk, messagebox 
 import customtkinter as ctk 
  
-import numpy as np 
-import torch 
-import pyexiv2 
 from PIL import Image, ImageOps
-from realesrgan import RealESRGANer 
-from basicsr.archs.rrdbnet_arch import RRDBNet 
-from basicsr.archs.srvgg_arch import SRVGGNetCompact 
-from gfpgan import GFPGANer 
 from batch_queue import BatchQueue, clean_metadata
-from queue_ui import QueueWindow
+from collections import deque
+from studio_ui import StudioWorkspace, StudioSidebar
+from version import APP_AUTHOR, APP_VERSION
 from queue import Empty, Queue 
 from microstock_utils import (
-    RAW_EXTENSIONS,
+    RAW_EXTENSIONS, IMAGE_EXTENSIONS,
     RequestPacer,
     blend_face_restoration,
     canonical_compute_engine,
@@ -102,26 +80,20 @@ try:
 except ImportError:
     pass
  
-ctk.set_appearance_mode("System")
+ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "stock_ai_config.json"
-IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp",
-    ".heic", ".heif",
-} | RAW_EXTENSIONS
-ACCENT_COLOR = "#2563eb"
-ACCENT_HOVER = "#1d4ed8"
+ACCENT_COLOR = "#a65e23"
+ACCENT_HOVER = "#894b1b"
 ACCENT_GREEN = "#10b981"
 ACCENT_GREEN_HOVER = "#059669"
 ACCENT_BLUE = "#3b82f6"
 ACCENT_BLUE_HOVER = "#2563eb"
 SIDEBAR_BG = ("#f1f5f9", "#0f172a")
-CARD_BG = ("#ffffff", "#1e293b")
-CARD_BORDER = ("#e2e8f0", "#334155")
-APP_VERSION = "2.3"
-APP_AUTHOR = "jiriproucil <j.proucil@gmail.com>"
+CARD_BG = ("#ffffff", "#20262d")
+CARD_BORDER = ("#e2e8f0", "#37404b")
 MAX_JPEG_BYTES = 46 * 1024 * 1024
 DEFAULT_ONLINE_METADATA_PROFILE = f"Google Gemini | {DEFAULT_ONLINE_METADATA_MODEL}"
 
@@ -341,7 +313,7 @@ TRANSLATIONS = {
             "• Maximum privacy: choose Offline for all three stages, disable Online, and after every required model has downloaded enable Offline only in Generation.\n\n"
             "HOW COMPLETE WORKS\n"
             "Each Create, Upscale and Metadata stage has its own enable checkbox, Online/Offline switch and model. Stages may be mixed freely. "
-            "An API key is needed only for an enabled online stage. If Create is disabled, Complete processes the existing images in the selected folder.\n\n"
+            "An API key is needed only for an enabled online stage. Complete processes the selected photos. Enabling Create adds a new image to this run.\n\n"
             "QUALITY CONTROLS\n"
             "• Tile Size trades speed for VRAM: 512 is faster, 128 uses less memory. • GFPGAN Strength blends the restored face with the original; inspect faces at 100%. "
             "• AI models can invent details and metadata. Inspect the final image, remove irrelevant keywords, and verify trademarks, people, anatomy and property releases. "
@@ -357,16 +329,11 @@ TRANSLATIONS = {
             "  - RAW Photos: .cr2, .nef, .arw, .dng, .orf, .rw2, .pef, .raf, .crw, .erf, .kdc, .mrw, .sr2, .srf\n"
             "  - HEIF/HEIC: Apple HEIC and standard HEIF (.heic, .heif)\n"
             "  - Standard: JPG, JPEG, PNG, WebP, TIFF (.tif, .tiff), BMP (.bmp)\n\n"
-            "• Output Format & Quality:\n"
-            "  - The output is always a JPEG image saved with maximum quality (quality=100, subsampling=0) "
-            "to prevent loss of detail or color depth.\n\n"
-            "• Target Directory & File Replacement:\n"
-            "  - Dedicated Subfolder: All processed JPEGs are saved in a subfolder named 'JPG' inside "
-            "the selected source folder, keeping raw negatives and metadata outputs cleanly organized.\n"
-            "  - Preservation (RAW, HEIF, TIFF): Original master files in these formats are always preserved and "
-            "never deleted from the source folder.\n"
-            "  - Preservation (JPG, PNG, WebP, BMP): These source files are also kept. A safely named result is "
-            "written to the 'JPG' subfolder and an existing output is never overwritten."
+            "• Library and drafts\n"
+            "  Open a folder, select photos and save edits in the metadata editor. The folder’s .microstockforge-v3 directory stores drafts.\n\n"
+            "• Export\n"
+            "  Export selection writes JPEG copies with embedded metadata and CSV files for Adobe Stock and Shutterstock to JPG-v3. "
+            "A title and at least one keyword are required. Source photos are preserved."
         ),
         
         "about_app_name": "Name",
@@ -591,7 +558,7 @@ TRANSLATIONS = {
             "• Nejvyšší soukromí: u všech tří kroků zvolte Offline a po prvním stažení všech potřebných modelů zapněte u Generování volbu Pouze offline.\n\n"
             "JAK FUNGUJE KOMPLETNÍ PROCES\n"
             "Každý krok Tvorba, Zvětšení a Metadata má vlastní zaškrtávátko, volbu Online/Offline a model. Kroky lze libovolně kombinovat. "
-            "API klíč je potřeba jen pro zapnutý online krok. Když Tvorbu vypnete, Kompletní proces zpracuje již existující obrázky ve vybrané složce.\n\n"
+            "API klíč je potřeba jen pro zapnutý online krok. Kompletní proces zpracuje vybrané fotografie. Zapnutím Tvorby přidáte do zpracování i nový obrázek.\n\n"
             "OVLÁDÁNÍ KVALITY\n"
             "• Velikost dlaždice vyměňuje rychlost za VRAM: 512 je rychlejší, 128 spotřebuje méně paměti. • Síla GFPGAN míchá opravený obličej s původním; obličeje kontrolujte při 100 %. "
             "• AI může domyslet detaily i chybná metadata. Zkontrolujte finální obrázek, odstraňte nesouvisející klíčová slova a ověřte ochranné známky, osoby, anatomii a souhlasy vlastníků. "
@@ -607,16 +574,11 @@ TRANSLATIONS = {
             "  - RAW fotografie: .cr2, .nef, .arw, .dng, .orf, .rw2, .pef, .raf, .crw, .erf, .kdc, .mrw, .sr2, .srf\n"
             "  - HEIF/HEIC: Apple HEIC a standardní HEIF (.heic, .heif)\n"
             "  - Standardní: JPG, JPEG, PNG, WebP, TIFF (.tif, .tiff), BMP (.bmp)\n\n"
-            "• Výstupní formát a kvalita:\n"
-            "  - Výstupem je vždy soubor typu JPEG uložený v maximální možné kvalitě (quality=100, subsampling=0), "
-            "čímž se předchází jakékoli ztrátě detailů nebo barevné hloubky.\n\n"
-            "• Cílový adresář a nahrazování souborů:\n"
-            "  - Podsložka JPG: Všechny zpracované JPEG soubory se ukládají do podsložky s názvem 'JPG' uvnitř "
-            "vybrané zdrojové složky, což udržuje originální soubory a výstupy přehledně oddělené.\n"
-            "  - Zachování (RAW, HEIF, TIFF): Původní soubory těchto profesionálních formátů jsou vždy zachovány "
-            "a nikdy se ze zdrojové složky nemažou.\n"
-            "  - Zachování (JPG, PNG, WebP, BMP): Také tyto zdrojové soubory zůstávají zachované. Bezpečně pojmenovaný "
-            "výsledek se uloží do podsložky 'JPG' a existující výstup se nikdy nepřepíše."
+            "• Knihovna a koncepty\n"
+            "  Otevřete složku, vyberte fotografie a uložte úpravy v editoru metadat. Koncepty se ukládají do .microstockforge-v3 ve zdrojové složce.\n\n"
+            "• Export\n"
+            "  Exportovat výběr uloží do JPG-v3 kopie JPEG s vloženými metadaty a soubory CSV pro Adobe Stock a Shutterstock. "
+            "K exportu je potřeba název a alespoň jedno klíčové slovo. Zdrojové fotografie zůstávají zachované."
         ),
         
         "about_app_name": "Název",
@@ -733,14 +695,13 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         super().__init__() 
         self._loading_config = False  # True while load_config() fills the variables
  
-        self.title("MicrostockForge – Automation Engine")
-        self.geometry("1250x920")
-        self.minsize(1050, 680)
-        self.update_idletasks()
-        x = (self.winfo_screenwidth() - 1250) // 2
-        y = (self.winfo_screenheight() - 920) // 2
-        self.geometry(f"1250x920+{max(x, 0)}+{max(y, 0)}") 
- 
+        self.title("MicrostockForge v3")
+        width = min(1480, self.winfo_screenwidth() - 30)
+        height = min(920, self.winfo_screenheight() - 92)
+        self.geometry(f"{width}x{height}+10+10")
+        self.minsize(min(990, width), min(600, height))
+        self.configure(fg_color="#14191f")
+
         self.selected_folder = ctk.StringVar(value="")
         self.selected_folder.trace_add("write", self.save_config)
 
@@ -762,7 +723,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.upscale_model = ctk.StringVar(value="RealESRGAN_x4plus") 
         self.upscale_model.trace_add("write", self.save_config) 
  
-        self.upscale_multiplier = ctk.StringVar(value="2") 
+        self.upscale_multiplier = ctk.StringVar(value="2x")
         self.upscale_multiplier.trace_add("write", self.save_config) 
  
         self.tile_size = ctk.StringVar(value="Medium Memory (Tile 256)") 
@@ -797,7 +758,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.complete_create_prompt = ctk.StringVar(value="")
         self.complete_upscale_enabled = ctk.BooleanVar(value=True)
         self.complete_upscale_mode = ctk.StringVar(value="Offline")
-        self.complete_upscale_model = ctk.StringVar(value="RealESRGAN_x4plus")
+        self.complete_upscale_model = ctk.StringVar(value="RealESRGAN_x2plus")
         self.complete_upscale_model.trace_add("write", self._sync_complete_upscale_model)
         self.complete_metadata_enabled = ctk.BooleanVar(value=True)
         self.complete_metadata_mode = ctk.StringVar(value="Online")
@@ -835,7 +796,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             variable.trace_add("write", self.save_config)
  
         self.batch_queue = None
-        self.queue_window = None
+        self.activity_lines = deque(maxlen=3000)
         self.review_exporting = False
         self.processing = False 
         self.stop_event = threading.Event()
@@ -851,7 +812,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.ui_queue = Queue() 
         self.after(50, self._process_ui_queue) 
  
-        self.language = ctk.StringVar(value="English")
+        self.language = ctk.StringVar(value="Čeština")
         self.load_config() 
         self._language_cache = self.language.get()
  
@@ -859,608 +820,34 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.grid_columnconfigure(1, weight=1) 
         self.grid_rowconfigure(0, weight=1) 
  
-        self.sidebar_frame = ctk.CTkFrame(self, width=340, corner_radius=0, fg_color=SIDEBAR_BG)
-        self.sidebar_frame.grid(row=0, column=0, sticky="ns")
-        self.sidebar_frame.grid_propagate(False)
-        self.sidebar_frame.grid_columnconfigure(0, weight=1)
-        self.sidebar_frame.grid_rowconfigure(11, weight=1)  # spacer between nav and version 
-        logo_path = APP_DIR / "Logo" / "Logo MicrostockForge.png"
-        has_logo = False
-        if logo_path.exists():
-            try:
-                pil_img = Image.open(logo_path)
-                self.logo_image = ctk.CTkImage(
-                    light_image=pil_img,
-                    dark_image=pil_img,
-                    size=(220, 73)
-                )
-                self.logo_label = ctk.CTkLabel(
-                    self.sidebar_frame,
-                    image=self.logo_image,
-                    text=""
-                )
-                self.logo_label.grid(row=0, column=0, padx=15, pady=(20, 8), sticky="n")
-                has_logo = True
-            except Exception:
-                pass
+        self.sidebar = StudioSidebar(self)
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
 
-        if not has_logo:
-            self.logo_label = ctk.CTkLabel( 
-                self.sidebar_frame, 
-                text="MicrostockForge", 
-                font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold"), 
-                text_color=ACCENT_COLOR,
-            ) 
-            self.logo_label.grid(row=0, column=0, padx=20, pady=(28, 0), sticky="w") 
- 
-        self.logo_subtitle = ctk.CTkLabel( 
-            self.sidebar_frame, 
-            text="Stock Automation Suite", 
-            font=ctk.CTkFont(family="Segoe UI", size=11), 
-            text_color=("gray45", "gray55"),
-        ) 
-        if has_logo:
-            self.logo_subtitle.grid(row=1, column=0, padx=20, pady=(2, 12), sticky="n")
-        else:
-            self.logo_subtitle.grid(row=1, column=0, padx=20, pady=(2, 16), sticky="w")
-
-        ctk.CTkFrame(self.sidebar_frame, height=1, fg_color=CARD_BORDER).grid(
-            row=2, column=0, sticky="ew", padx=16, pady=(0, 8)
-        )
-
-        self.btn_zveitsit = ctk.CTkButton( 
-            self.sidebar_frame, 
-            text=" ⚡ UPSCALE", 
-            fg_color="transparent", 
-            text_color=("gray20", "gray80"), 
-            hover_color=("gray80", "gray20"), 
-            anchor="w",
-            height=40,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            command=lambda: self.select_page("1"), 
-        ) 
-        self.btn_zveitsit.grid(row=3, column=0, padx=12, pady=4, sticky="ew")
-
-        self.btn_metadata = ctk.CTkButton( 
-            self.sidebar_frame, 
-            text=" 📝 METADATA", 
-            fg_color="transparent", 
-            text_color=("gray20", "gray80"), 
-            hover_color=("gray80", "gray20"), 
-            anchor="w", 
-            height=40,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            command=lambda: self.select_page("2"), 
-        ) 
-        self.btn_metadata.grid(row=4, column=0, padx=12, pady=4, sticky="ew")
-
-        self.btn_komplet = ctk.CTkButton( 
-            self.sidebar_frame, 
-            text=" 🚀 COMPLETE", 
-            fg_color="transparent", 
-            text_color=("gray20", "gray80"), 
-            hover_color=("gray80", "gray20"), 
-            anchor="w", 
-            height=40,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            command=lambda: self.select_page("3"), 
-        ) 
-        self.btn_komplet.grid(row=5, column=0, padx=12, pady=4, sticky="ew")
-
-        self.btn_photo_trends = ctk.CTkButton( 
-            self.sidebar_frame, 
-            text=" 📈 STOCK TRENDS", 
-            fg_color="transparent", 
-            text_color=("gray20", "gray80"), 
-            hover_color=("gray80", "gray20"), 
-            anchor="w", 
-            height=40,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            command=lambda: self.select_page("photo_trends"), 
-        ) 
-        self.btn_photo_trends.grid(row=6, column=0, padx=12, pady=4, sticky="ew")
-
-        self.btn_generate_images = ctk.CTkButton(
-            self.sidebar_frame,
-            text=" 🎨 AI GENERATE IMAGE",
-            fg_color="transparent",
-            text_color=("gray20", "gray80"),
-            hover_color=("gray80", "gray20"),
-            anchor="w",
-            height=40,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            command=lambda: self.select_page("generate_images"),
-        )
-        self.btn_generate_images.grid(row=7, column=0, padx=12, pady=4, sticky="ew")
-
-        ctk.CTkFrame(self.sidebar_frame, height=1, fg_color=CARD_BORDER).grid(
-            row=8, column=0, sticky="ew", padx=16, pady=12
-        )
-
-        self.btn_nastaveni = ctk.CTkButton(
-            self.sidebar_frame,
-            text=" ⚙️ SETTINGS",
-            fg_color="transparent",
-            text_color=("gray20", "gray80"),
-            hover_color=("gray80", "gray20"),
-            anchor="w",
-            height=40,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            command=lambda: self.select_page("settings"),
-        )
-        self.btn_nastaveni.grid(row=9, column=0, padx=12, pady=4, sticky="ew")
-
-        self.btn_about = ctk.CTkButton(
-            self.sidebar_frame,
-            text=" ℹ️ ABOUT",
-            fg_color="transparent",
-            text_color=("gray20", "gray80"),
-            hover_color=("gray80", "gray20"),
-            anchor="w",
-            height=40,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            command=lambda: self.select_page("about"),
-        )
-        self.btn_about.grid(row=10, column=0, padx=12, pady=4, sticky="ew")
-
-        self.version_label = ctk.CTkLabel(
-            self.sidebar_frame,
-            text=f"v{APP_VERSION}",
-            font=ctk.CTkFont(family="Segoe UI", size=10),
-            text_color=("gray55", "gray45"),
-        )
-        self.version_label.grid(row=12, column=0, padx=20, pady=(0, 16), sticky="sw")
- 
         self.content_frame = ctk.CTkFrame(self, fg_color="transparent") 
-        self.content_frame.grid(row=0, column=1, sticky="nsew", padx=20, pady=20) 
+        self.content_frame.grid(row=0, column=1, sticky="nsew", padx=16, pady=14)
         self.content_frame.grid_rowconfigure(0, weight=1)
         self.content_frame.grid_columnconfigure(0, weight=1)
  
-        self.create_work_view() 
         self.create_settings_view() 
         self.create_photo_trends_view() 
         self.create_image_generation_view()
         self.create_about_view() 
  
         sys.stdout = CustomStdout(self.log_from_stdout) 
-        self.select_page("3")
+        self.workspace = StudioWorkspace(self.content_frame, self)
+        self.select_page("workspace")
         self.bind("<Configure>", self._on_window_configure) 
  
         self.update_ui_language()
         self.apply_provider_ui()
-        self.update_metadata_backend_ui()
-        self.update_upscale_backend_ui()
         self.update_complete_model_lists()
         self.update_image_generation_models()
         self.language.trace_add("write", self.on_language_change)
- 
-    def create_work_view(self): 
-        self.work_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
-        self.work_frame.grid_columnconfigure(0, weight=1)
-        self.work_frame.grid_rowconfigure(0, weight=1)
-
-        self.work_scroll = ctk.CTkScrollableFrame(self.work_frame, fg_color="transparent")
-        self.work_scroll.grid(row=0, column=0, sticky="nsew")
-
-        self.work_header = ctk.CTkFrame(self.work_scroll, fg_color="transparent") 
-        self.work_header.pack(fill="x", pady=(0, 20)) 
-
-        self.work_title = ctk.CTkLabel( 
-            self.work_header, text="Mode", font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold") 
-        ) 
-        self.work_title.pack(side="left", anchor="w") 
-
-        self.status_badge = ctk.CTkLabel( 
-            self.work_header, 
-            text="Ready", 
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
-            fg_color=("gray85", "gray25"), 
-            corner_radius=8, 
-            text_color=("gray30", "gray70"),
-            padx=12,
-            pady=4,
-        ) 
-        self.status_badge.pack(side="right", anchor="e") 
- 
-        self.f_card = CardFrame(
-            self.work_scroll,
-            title="Data Source",
-            subtitle="Folder with JPG, PNG, WEBP and other supported images",
-        )
-        self.f_card.pack(fill="x", pady=(0, 15)) 
-        
-        self.f_entry = ctk.CTkEntry( 
-            self.f_card.content, 
-            textvariable=self.selected_folder, 
-            placeholder_text="Select image folder...", 
-            height=35
-        ) 
-        self.f_entry.pack(side="left", fill="x", expand=True, padx=(0, 10)) 
-        self.f_btn = ctk.CTkButton( 
-            self.f_card.content, text="Browse...", width=100, height=35, command=self.browse_folder 
-        ) 
-        self.f_btn.pack(side="right") 
-
-        # Backend controls are intentionally available in the task pages too.
-        # The Settings page remains the place for API keys and global defaults.
-        self.upscale_backend_work_card = CardFrame(
-            self.work_scroll,
-            title="Online / Offline Processing",
-            subtitle="Choose the processing mode here; no need to open Settings",
-        )
-        upscale_backend = self.upscale_backend_work_card.content
-        upscale_backend.grid_columnconfigure(1, weight=1)
-        self.work_upscale_mode_label = ctk.CTkLabel(
-            upscale_backend, text="PROCESSING MODE", font=ctk.CTkFont(size=12, weight="bold")
-        )
-        self.work_upscale_mode_label.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.work_upscale_mode_menu = ctk.CTkOptionMenu(
-            upscale_backend,
-            values=["Offline", "Online"],
-            variable=self.upscale_mode,
-            command=lambda _value: self.update_upscale_backend_ui(),
-            width=140,
-        )
-        self.work_upscale_mode_menu.grid(row=0, column=1, sticky="ew", pady=5)
-        self.work_online_upscale_label = ctk.CTkLabel(
-            upscale_backend, text="ONLINE MODEL", font=ctk.CTkFont(size=12, weight="bold")
-        )
-        self.work_online_upscale_label.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.work_online_upscale_model_menu = ctk.CTkOptionMenu(
-            upscale_backend, values=list(ONLINE_UPSCALE_MODELS), variable=self.online_upscale_model
-        )
-        self.work_online_upscale_model_menu.grid(row=1, column=1, sticky="ew", pady=5)
-
-        self.metadata_backend_work_card = CardFrame(
-            self.work_scroll,
-            title="Online / Offline Processing",
-            subtitle="Choose processing mode, provider and metadata model here",
-        )
-        metadata_backend = self.metadata_backend_work_card.content
-        metadata_backend.grid_columnconfigure(1, weight=1)
-        self.work_metadata_mode_label = ctk.CTkLabel(
-            metadata_backend, text="PROCESSING MODE", font=ctk.CTkFont(size=12, weight="bold")
-        )
-        self.work_metadata_mode_label.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.work_metadata_mode_menu = ctk.CTkOptionMenu(
-            metadata_backend,
-            values=["Online", "Offline"],
-            variable=self.metadata_mode,
-            command=lambda _value: self.update_metadata_backend_ui(),
-        )
-        self.work_metadata_mode_menu.grid(row=0, column=1, sticky="ew", pady=5)
-        self.work_offline_metadata_label = ctk.CTkLabel(
-            metadata_backend, text="OFFLINE METADATA MODEL", font=ctk.CTkFont(size=12, weight="bold")
-        )
-        self.work_offline_metadata_label.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.work_offline_metadata_model_menu = ctk.CTkOptionMenu(
-            metadata_backend, values=list(OFFLINE_METADATA_MODELS), variable=self.offline_metadata_model
-        )
-        self.work_offline_metadata_model_menu.grid(row=1, column=1, sticky="ew", pady=5)
-        self.work_metadata_provider_label = ctk.CTkLabel(
-            metadata_backend, text="PLATFORM", font=ctk.CTkFont(size=12, weight="bold")
-        )
-        self.work_metadata_provider_label.grid(row=2, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.work_metadata_provider_menu = ctk.CTkOptionMenu(
-            metadata_backend,
-            values=["Google Gemini", "OpenAI"],
-            variable=self.ai_provider,
-            command=self.on_provider_change,
-        )
-        self.work_metadata_provider_menu.grid(row=2, column=1, sticky="ew", pady=5)
-        self.work_metadata_model_label = ctk.CTkLabel(
-            metadata_backend, text="MODEL", font=ctk.CTkFont(size=12, weight="bold")
-        )
-        self.work_metadata_model_label.grid(row=3, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.work_metadata_model_menu = ctk.CTkOptionMenu(
-            metadata_backend, values=[], variable=self.model_name, command=self.on_model_change
-        )
-        self.work_metadata_model_menu.grid(row=3, column=1, sticky="ew", pady=5)
-        self.work_custom_model_frame = ctk.CTkFrame(metadata_backend, fg_color="transparent")
-        self.work_custom_model_frame.grid_columnconfigure(0, weight=1)
-        self.work_custom_model_label = ctk.CTkLabel(
-            self.work_custom_model_frame,
-            text="MANUAL MODEL ENTRY (ADVANCED):",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color="#e67e22",
-        )
-        self.work_custom_model_label.grid(row=0, column=0, sticky="w", pady=(5, 4))
-        self.work_custom_model_entry = ctk.CTkEntry(
-            self.work_custom_model_frame,
-            textvariable=self.custom_model_name,
-            placeholder_text="Enter exact identifier (e.g. gemini-3.1-flash-lite-preview)",
-        )
-        self.work_custom_model_entry.grid(row=1, column=0, sticky="ew")
-
-        self.upscale_settings_frame = CardFrame(
-            self.work_scroll,
-            title="Upscale Settings (Offline)",
-            subtitle="Local GPU/CPU engine, Real-ESRGAN model, tile size and face restoration strength",
-        )
-         
-        self.row2_frame = ctk.CTkFrame(self.upscale_settings_frame.content, fg_color="transparent") 
-        self.row2_frame.pack(fill="x", pady=(0, 15)) 
-        self.row2_frame.grid_columnconfigure(0, weight=1, uniform="row2")
-        self.row2_frame.grid_columnconfigure(1, weight=1, uniform="row2")
-
-        self.engine_sub_frame = ctk.CTkFrame(self.row2_frame, fg_color="transparent") 
-        self.engine_sub_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        self.lbl_engine = ctk.CTkLabel( 
-            self.engine_sub_frame, 
-            text="COMPUTE ENGINE", 
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
-        ) 
-        self.lbl_engine.pack(anchor="w", pady=(0, 4)) 
-        self.dropdown_engine = ctk.CTkOptionMenu( 
-            self.engine_sub_frame, 
-            values=["Auto", "CUDA (Nvidia GPU)", "CPU", "MPS (Apple)", "NPU / AMD (DirectML)"], 
-            variable=self.compute_engine, 
-            height=35, 
-        ) 
-        self.dropdown_engine.pack(fill="x") 
- 
-        self.umodel_sub_frame = ctk.CTkFrame(self.row2_frame, fg_color="transparent") 
-        self.umodel_sub_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        self.lbl_umodel = ctk.CTkLabel( 
-            self.umodel_sub_frame, 
-            text="UPSCALE MODEL", 
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
-        ) 
-        self.lbl_umodel.pack(anchor="w", pady=(0, 4)) 
-        self.dropdown_umodel = ctk.CTkOptionMenu( 
-            self.umodel_sub_frame, 
-            values=[
-                "RealESRGAN_x4plus",
-                "RealESRGAN_x2plus",
-                "RealESRNet_x4plus",
-                "realesr-general-wdn-x4v3",
-                "realesr-general-x4v3",
-                "RealESRGAN_x4plus_anime_6B"
-            ], 
-            variable=self.upscale_model, 
-            height=35, 
-        ) 
-        self.dropdown_umodel.pack(fill="x") 
- 
-        self.row3_frame = ctk.CTkFrame(self.upscale_settings_frame.content, fg_color="transparent") 
-        self.row3_frame.pack(fill="x", pady=(0, 15)) 
-        self.row3_frame.grid_columnconfigure(0, weight=1, uniform="row3")
-        self.row3_frame.grid_columnconfigure(1, weight=1, uniform="row3")
-
-        self.multiplier_sub_frame = ctk.CTkFrame(self.row3_frame, fg_color="transparent") 
-        self.multiplier_sub_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        self.lbl_multiplier = ctk.CTkLabel( 
-            self.multiplier_sub_frame, 
-            text="UPSCALE MULTIPLIER", 
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
-        ) 
-        self.lbl_multiplier.pack(anchor="w", pady=(0, 4)) 
-        self.entry_multiplier = ctk.CTkEntry( 
-            self.multiplier_sub_frame, 
-            textvariable=self.upscale_multiplier, 
-            height=35, 
-        ) 
-        self.entry_multiplier.pack(fill="x") 
- 
-        self.tile_sub_frame = ctk.CTkFrame(self.row3_frame, fg_color="transparent") 
-        self.tile_sub_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        self.lbl_tile = ctk.CTkLabel( 
-            self.tile_sub_frame, 
-            text="TILE SIZE (VRAM)", 
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
-        ) 
-        self.lbl_tile.pack(anchor="w", pady=(0, 4)) 
-        self.dropdown_tile = ctk.CTkOptionMenu( 
-            self.tile_sub_frame, 
-            values=["Small memory (Tile 128)", "Medium Memory (Tile 256)", "Large memory (Tile 512)"], 
-            variable=self.tile_size, 
-            height=35, 
-        ) 
-        self.dropdown_tile.pack(fill="x") 
- 
-        self.row4_frame = ctk.CTkFrame(self.upscale_settings_frame.content, fg_color="transparent") 
-        self.row4_frame.pack(fill="both", expand=True, pady=(0, 5)) 
- 
-        self.face_sub_frame = ctk.CTkFrame(self.row4_frame, fg_color="transparent") 
-        self.face_sub_frame.pack(side="left", fill="both", expand=True, padx=(0, 0)) 
-        self.lbl_face = ctk.CTkLabel( 
-            self.face_sub_frame, 
-            text="FACE FIX STRENGTH", 
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
-        ) 
-        self.lbl_face.pack(anchor="w", pady=(0, 4)) 
-         
-        self.face_slider_frame = ctk.CTkFrame(self.face_sub_frame, fg_color="transparent") 
-        self.face_slider_frame.pack(fill="x") 
-        self.slider_face = ctk.CTkSlider( 
-            self.face_slider_frame,  
-            from_=0.0,  
-            to=1.0,  
-            variable=self.face_fix_weight, 
-            number_of_steps=100 
-        ) 
-        self.slider_face.pack(side="left", fill="x", expand=True) 
-        self.lbl_face_val = ctk.CTkLabel(self.face_slider_frame, text="0.97", width=40, font=ctk.CTkFont(family="Segoe UI", weight="bold")) 
-        self.lbl_face_val.pack(side="right", padx=(10, 0)) 
-         
-        def update_face_lbl(*args): 
-            self.lbl_face_val.configure(text=f"{self.face_fix_weight.get():.2f}") 
-        self.face_fix_weight.trace_add("write", update_face_lbl) 
-        update_face_lbl() 
-        
-        self.row5_frame = ctk.CTkFrame(self.work_scroll, fg_color="transparent") 
-        self.row5_frame.pack(fill="x", pady=(10, 5)) 
-        self.checkbox_limit_size = ctk.CTkCheckBox( 
-            self.row5_frame, 
-            text="LIMIT FILE SIZE TO 46MB", 
-            variable=self.limit_file_size, 
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
-            fg_color=ACCENT_COLOR, 
-            hover_color=ACCENT_HOVER, 
-        ) 
-        self.checkbox_limit_size.pack(anchor="w", padx=5) 
-
-        self.complete_pipeline_card = CardFrame(
-            self.work_scroll,
-            title="Complete Process Pipeline",
-            subtitle="Enable each stage and independently choose Online or Offline processing",
-        )
-        pipeline = self.complete_pipeline_card.content
-        pipeline.grid_columnconfigure(2, weight=1)
-
-        self.complete_create_check = ctk.CTkCheckBox(
-            pipeline, text="1. CREATE IMAGES", variable=self.complete_create_enabled
-        )
-        self.complete_create_check.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=6)
-        self.complete_create_mode_menu = ctk.CTkOptionMenu(
-            pipeline, values=["Offline", "Online"], variable=self.complete_create_mode,
-            command=lambda _value: self.update_complete_model_lists(), width=120,
-        )
-        self.complete_create_mode_menu.grid(row=0, column=1, padx=8, pady=6)
-        self.complete_create_model_menu = ctk.CTkOptionMenu(
-            pipeline, values=list(OFFLINE_IMAGE_MODELS), variable=self.complete_create_model
-        )
-        self.complete_create_model_menu.grid(row=0, column=2, sticky="ew", padx=(8, 0), pady=6)
-        self.complete_prompt_entry = ctk.CTkEntry(
-            pipeline,
-            textvariable=self.complete_create_prompt,
-            placeholder_text="Prompt used when image creation is enabled",
-        )
-        self.complete_prompt_entry.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-
-        self.complete_upscale_check = ctk.CTkCheckBox(
-            pipeline, text="2. UPSCALE", variable=self.complete_upscale_enabled
-        )
-        self.complete_upscale_check.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=6)
-        self.complete_upscale_mode_menu = ctk.CTkOptionMenu(
-            pipeline, values=["Offline", "Online"], variable=self.complete_upscale_mode,
-            command=lambda _value: self.update_complete_model_lists(), width=120,
-        )
-        self.complete_upscale_mode_menu.grid(row=2, column=1, padx=8, pady=6)
-        self.complete_upscale_model_menu = ctk.CTkOptionMenu(
-            pipeline, values=self._offline_upscale_models(), variable=self.complete_upscale_model
-        )
-        self.complete_upscale_model_menu.grid(row=2, column=2, sticky="ew", padx=(8, 0), pady=6)
-
-        self.complete_metadata_check = ctk.CTkCheckBox(
-            pipeline, text="3. METADATA", variable=self.complete_metadata_enabled
-        )
-        self.complete_metadata_check.grid(row=3, column=0, sticky="w", padx=(0, 10), pady=6)
-        self.complete_metadata_mode_menu = ctk.CTkOptionMenu(
-            pipeline, values=["Offline", "Online"], variable=self.complete_metadata_mode,
-            command=lambda _value: self.update_complete_model_lists(), width=120,
-        )
-        self.complete_metadata_mode_menu.grid(row=3, column=1, padx=8, pady=6)
-        self.complete_metadata_model_menu = ctk.CTkOptionMenu(
-            pipeline,
-            values=self._online_metadata_models(),
-            variable=self.complete_metadata_model,
-            command=lambda _value: self.update_complete_model_lists(),
-        )
-        self.complete_metadata_model_menu.grid(row=3, column=2, sticky="ew", padx=(8, 0), pady=6)
-        self.complete_metadata_custom_entry = ctk.CTkEntry(
-            pipeline,
-            textvariable=self.custom_model_name,
-            placeholder_text="Enter exact API model ID, e.g. gemini-3.1-flash-lite-preview",
-        )
-        self.complete_pipeline_card.pack(fill="x", pady=(10, 5))
- 
-        self.start_btn = ctk.CTkButton( 
-            self.work_scroll, 
-            text="START ACTION", 
-            height=48, 
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"), 
-            fg_color=ACCENT_GREEN,
-            hover_color=ACCENT_GREEN_HOVER,
-            text_color="white",
-            corner_radius=10,
-            command=self.start_processing_thread, 
-        ) 
-        self.start_btn.pack(fill="x", pady=(20, 10)) 
-
-        self.stop_btn = ctk.CTkButton(
-            self.work_scroll,
-            text="STOP",
-            height=36,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            fg_color="#dc2626",
-            hover_color="#b91c1c",
-            text_color="white",
-            text_color_disabled=("gray55", "gray55"),
-            corner_radius=10,
-            state="disabled",
-            command=self.request_stop,
-        )
-        self.stop_btn.pack(fill="x", pady=(0, 10))
-
-        self.queue_button = ctk.CTkButton(
-            self.work_scroll, text=self.t("btn_queue"),
-            height=38, command=self.open_queue_window,
-        )
-        self.queue_button.pack(fill="x", pady=(0, 10))
- 
-        # Progress bar + percent label: side-by-side layout with transparent background
-        # to avoid overlapping and visible background box artifacts.
-        self.progress_wrapper = ctk.CTkFrame(
-            self.work_scroll,
-            fg_color="transparent",
-            height=26,
-        )
-        self.progress_wrapper.pack(fill="x", pady=(0, 5))
-
-        self.progress_label = ctk.CTkLabel(
-            self.progress_wrapper,
-            text="0%",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            text_color=("gray15", "gray90"),
-            fg_color="transparent",
-        )
-        self.progress_label.pack(side="right", padx=(10, 0))
-
-        self.progress_bar = ctk.CTkProgressBar(
-            self.progress_wrapper,
-            height=12,
-            progress_color=ACCENT_GREEN,
-            border_width=0,
-        )
-        self.progress_bar.pack(side="left", fill="x", expand=True, pady=7)
-        self.progress_bar.set(0)
-
-        self.log_card = CardFrame(self.work_scroll, title="Activity Log", subtitle="Processing output and API messages")
-        self.log_card.pack(fill="both", expand=True, pady=(10, 0))
-
-        log_toolbar = ctk.CTkFrame(self.log_card.content, fg_color="transparent")
-        log_toolbar.pack(fill="x", pady=(0, 8))
-        self.clear_log_btn = ctk.CTkButton(
-            log_toolbar,
-            text="Clear log",
-            width=90,
-            height=28,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            fg_color=("gray85", "gray30"),
-            hover_color=("gray75", "gray40"),
-            text_color=("gray25", "gray85"),
-            command=self.clear_log,
-        )
-        self.clear_log_btn.pack(side="right")
-
-        log_container = ctk.CTkFrame(self.log_card.content, fg_color="transparent")
-        log_container.pack(fill="both", expand=True)
-
-        self.log_text = ctk.CTkTextbox(
-            log_container,
-            font=ctk.CTkFont(family="Consolas", size=12),
-            fg_color=("gray96", "gray10"),
-            corner_radius=10,
-            border_width=1,
-            border_color=CARD_BORDER,
-            wrap="none",
-        )
-        self.log_text.pack(fill="both", expand=True)
-        self.log_text.bind("<Enter>", lambda e: self.log_text.focus_set())
-        self.log_text.bind("<MouseWheel>", self._on_log_mousewheel)
-        self.log_text.bind("<Button-4>", self._on_log_mousewheel)
-        self.log_text.bind("<Button-5>", self._on_log_mousewheel)
+        self.protocol("WM_DELETE_WINDOW", self.workspace.close_app)
+        self.bind("<Control-o>", lambda _e: self.workspace.choose_folder())
+        self.bind("<Control-s>", lambda _e: self.workspace.keyboard_save())
+        if self.selected_folder.get():
+            self.after(100, lambda: self.workspace.open_folder(self.selected_folder.get()))
  
     def create_settings_view(self): 
         self.settings_frame = ctk.CTkScrollableFrame(self.content_frame, fg_color="transparent") 
@@ -1513,6 +900,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         ) 
         self.entry_key.pack(fill="x") 
  
+        self.stability_caption = ctk.CTkLabel(self.settings_card.content, text="Stability AI · API key", anchor="w")
+        self.stability_caption.pack(fill="x")
+        ctk.CTkEntry(self.settings_card.content, textvariable=self.stability_api_key,
+                     show="*", height=35).pack(fill="x")
+
         self.model_card = CardFrame(self.settings_frame, title="Model Configuration")
         self.model_card.pack(fill="x", pady=(0, 15))
 
@@ -1549,47 +941,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
         self.update_model_dropdown_list() 
 
-        self.backend_card = CardFrame(self.settings_frame, title="Online / Offline AI Backends")
-        self.backend_card.pack(fill="x", pady=(0, 15))
-        backend = self.backend_card.content
-        backend.grid_columnconfigure(1, weight=1)
-
-        self.lbl_metadata_mode = ctk.CTkLabel(backend, text="METADATA MODE", font=ctk.CTkFont(size=12, weight="bold"))
-        self.lbl_metadata_mode.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.metadata_mode_menu = ctk.CTkOptionMenu(
-            backend, values=["Online", "Offline"], variable=self.metadata_mode,
-            command=lambda _value: self.update_metadata_backend_ui(),
-        )
-        self.metadata_mode_menu.grid(row=0, column=1, sticky="ew", pady=5)
-        self.lbl_offline_metadata_model = ctk.CTkLabel(backend, text="OFFLINE METADATA MODEL", font=ctk.CTkFont(size=12, weight="bold"))
-        self.lbl_offline_metadata_model.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.offline_metadata_model_menu = ctk.CTkOptionMenu(
-            backend, values=list(OFFLINE_METADATA_MODELS), variable=self.offline_metadata_model
-        )
-        self.offline_metadata_model_menu.grid(row=1, column=1, sticky="ew", pady=5)
-
-        self.lbl_stability_key = ctk.CTkLabel(backend, text="STABILITY AI API KEY", font=ctk.CTkFont(size=12, weight="bold"))
-        self.lbl_stability_key.grid(row=2, column=0, sticky="w", padx=(0, 12), pady=5)
-        self.entry_stability_key = ctk.CTkEntry(
-            backend, textvariable=self.stability_api_key, show="*", placeholder_text="Stability AI API key"
-        )
-        self.entry_stability_key.grid(row=2, column=1, sticky="ew", pady=5)
-
-        self.lbl_upscale_mode = ctk.CTkLabel(backend, text="UPSCALE MODE", font=ctk.CTkFont(size=12, weight="bold"))
-        self.lbl_upscale_mode.grid(row=3, column=0, sticky="w", padx=(0, 12), pady=5)
-        upscale_backend_row = ctk.CTkFrame(backend, fg_color="transparent")
-        upscale_backend_row.grid(row=3, column=1, sticky="ew", pady=5)
-        upscale_backend_row.grid_columnconfigure(1, weight=1)
-        self.upscale_mode_menu = ctk.CTkOptionMenu(
-            upscale_backend_row, values=["Offline", "Online"], variable=self.upscale_mode,
-            command=lambda _value: self.update_upscale_backend_ui(), width=120,
-        )
-        self.upscale_mode_menu.grid(row=0, column=0, padx=(0, 8))
-        self.online_upscale_model_menu = ctk.CTkOptionMenu(
-            upscale_backend_row, values=list(ONLINE_UPSCALE_MODELS), variable=self.online_upscale_model
-        )
-        self.online_upscale_model_menu.grid(row=0, column=1, sticky="ew")
- 
         # Language Settings Card
         self.lang_card = CardFrame(self.settings_frame, title="App Settings")
         self.lang_card.pack(fill="x", pady=(0, 15))
@@ -2037,7 +1388,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.card_app.pack(fill="x", pady=(0, 10))
 
         app_info_text = (
-            f"Name: MicrostockForge – Automation Engine\n"
+            f"Name: MicrostockForge\n"
             f"Version: {APP_VERSION}\n"
             f"Author: {APP_AUTHOR}\n"
             f"Face Restoration Model: GFPGAN v1.4 (Clean Arch)\n"
@@ -2094,10 +1445,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
     def on_model_change(self, choice): 
         if choice in ["Custom model...", "Vlastní model..."]: 
             self.custom_model_frame.pack(fill="x", pady=(5, 15)) 
-            self.work_custom_model_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 5))
         else: 
             self.custom_model_frame.pack_forget() 
-            self.work_custom_model_frame.grid_forget()
         self.save_config() 
  
     def update_model_dropdown_list(self): 
@@ -2106,15 +1455,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         else: 
             list_models = list(ONLINE_METADATA_MODELS["OpenAI"].values()) + ["Custom model..."]
         self.dropdown_model.configure(values=list_models) 
-        self.work_metadata_model_menu.configure(values=list_models)
         if self.model_name.get() not in list_models:
             self.model_name.set(list_models[0])
         if self.model_name.get() == "Custom model...": 
             self.custom_model_frame.pack(fill="x", pady=(5, 15)) 
-            self.work_custom_model_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 5))
         else: 
             self.custom_model_frame.pack_forget() 
-            self.work_custom_model_frame.grid_forget()
 
     @staticmethod
     def _offline_upscale_models():
@@ -2148,31 +1494,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             for label in models
         ]
 
-    @staticmethod
-    def _set_menu_values(menu, variable, values):
-        menu.configure(values=values)
-        if variable.get() not in values:
-            variable.set(values[0])
-
-    def update_metadata_backend_ui(self):
-        offline = self.metadata_mode.get() == "Offline"
-        self.offline_metadata_model_menu.configure(state="normal" if offline else "disabled")
-        self.work_offline_metadata_model_menu.configure(state="normal" if offline else "disabled")
-        self.dropdown_provider.configure(state="disabled" if offline else "normal")
-        self.dropdown_model.configure(state="disabled" if offline else "normal")
-        self.work_metadata_provider_menu.configure(state="disabled" if offline else "normal")
-        self.work_metadata_model_menu.configure(state="disabled" if offline else "normal")
-        if offline:
-            self.work_custom_model_frame.grid_forget()
-        elif self.model_name.get() in ["Custom model...", "Vlastní model..."]:
-            self.work_custom_model_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 5))
-
-    def update_upscale_backend_ui(self):
-        online = self.upscale_mode.get() == "Online"
-        self.online_upscale_model_menu.configure(state="normal" if online else "disabled")
-        self.work_online_upscale_model_menu.configure(state="normal" if online else "disabled")
-        self.dropdown_umodel.configure(state="disabled" if online else "normal")
-
     def _sync_complete_upscale_model(self, *_args):
         """Keep the shared Upscale Settings model aligned with Complete Process."""
         if self._loading_config:
@@ -2199,20 +1520,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             if self.complete_metadata_mode.get() == "Online"
             else list(OFFLINE_METADATA_MODELS)
         )
-        self._set_menu_values(self.complete_create_model_menu, self.complete_create_model, create_values)
-        self._set_menu_values(self.complete_upscale_model_menu, self.complete_upscale_model, upscale_values)
-        self._set_menu_values(self.complete_metadata_model_menu, self.complete_metadata_model, metadata_values)
-        selected_metadata = self.complete_metadata_model.get()
-        custom_metadata = (
-            self.complete_metadata_mode.get() == "Online"
-            and selected_metadata.endswith(" | Custom model...")
-        )
-        if custom_metadata:
-            self.complete_metadata_custom_entry.grid(
-                row=4, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=(0, 8)
-            )
-        else:
-            self.complete_metadata_custom_entry.grid_forget()
+        for variable, choices in ((self.complete_create_model, create_values),
+                                  (self.complete_upscale_model, upscale_values),
+                                  (self.complete_metadata_model, metadata_values)):
+            if variable.get() not in choices:
+                variable.set(choices[0])
 
     def update_image_generation_models(self):
         online = self.image_mode.get() == "Online"
@@ -2263,89 +1575,25 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         return "auto"
  
     def select_page(self, page_id): 
-        if self.processing and page_id in ["settings", "photo_trends", "generate_images", "about"]: 
-            return
         if self.generating_images and page_id != "generate_images":
-            return 
- 
-        for btn in (
-            self.btn_zveitsit,
-            self.btn_metadata,
-            self.btn_komplet,
-            self.btn_photo_trends,
-            self.btn_generate_images,
-            self.btn_nastaveni,
-            self.btn_about,
-        ): 
-            btn.configure(text_color=("gray20", "gray80")) 
-            self._nav_btn_idle(btn) 
- 
-        self.work_frame.pack_forget() 
-        self.settings_frame.pack_forget() 
-        self.photo_trends_frame.pack_forget() 
-        self.image_generation_frame.pack_forget()
-        self.about_frame.pack_forget() 
- 
-        if page_id in ["1", "2", "3"]: 
-            self.current_mode = page_id 
-            self.queue_button.pack_forget()
-            if page_id != "1":
-                self.queue_button.pack(fill="x", pady=(0, 10), before=self.progress_wrapper)
-            self.work_frame.pack(fill="both", expand=True) 
-            self.upscale_backend_work_card.pack_forget()
-            self.metadata_backend_work_card.pack_forget()
-            t = TRANSLATIONS[self.language.get()]
-            if page_id == "1": 
-                self.complete_pipeline_card.pack_forget()
-                self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
-                self.upscale_settings_frame.pack(fill="both", expand=True, pady=(0, 15), before=self.row5_frame) 
-                self.upscale_backend_work_card.pack(fill="x", pady=(0, 15), before=self.upscale_settings_frame)
-                self.work_title.configure( 
-                    text=t["mode_upscale_only"]
-                ) 
-                self._nav_btn_active(self.btn_zveitsit) 
-                self.set_status(t["status_upscale"], ("#d5e8f7", "#1e3a5f")) 
-            elif page_id == "2": 
-                self.complete_pipeline_card.pack_forget()
-                self.upscale_settings_frame.pack_forget() 
-                self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
-                self.metadata_backend_work_card.pack(fill="x", pady=(0, 15), before=self.row5_frame)
-                self.work_title.configure( 
-                    text=t["mode_metadata_only"]
-                ) 
-                self._nav_btn_active(self.btn_metadata) 
-                self.set_status(t["status_metadata"], ("#e8dff5", "#2d2440")) 
-            elif page_id == "3": 
-                self.complete_pipeline_card.pack(fill="x", pady=(10, 5), before=self.start_btn)
-                self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
-                self.upscale_settings_frame.pack(fill="both", expand=True, pady=(0, 15), before=self.row5_frame) 
-                self.work_title.configure( 
-                    text=t["mode_complete"]
-                ) 
-                self._nav_btn_active(self.btn_komplet) 
-                self.set_status(t["status_complete"], ("#d5f0e0", "#1e3d2f")) 
-        elif page_id == "photo_trends": 
-            self.photo_trends_frame.pack(fill="both", expand=True) 
-            self._nav_btn_active(self.btn_photo_trends) 
-            t = TRANSLATIONS[self.language.get()]
-            self.set_status(t["status_trends"], ("#d5e3f7", "#1a2f4a")) 
-            self.after_idle(self._resize_trends_columns) 
-        elif page_id == "generate_images":
-            self.image_generation_frame.pack(fill="both", expand=True)
-            self._nav_btn_active(self.btn_generate_images)
-            t = TRANSLATIONS[self.language.get()]
-            self.set_status(t["status_generate"], ("#dff5e8", "#173d2b"))
-        elif page_id == "settings": 
-            self.settings_frame.pack(fill="both", expand=True) 
-            self._nav_btn_active(self.btn_nastaveni) 
-            t = TRANSLATIONS[self.language.get()]
-            self.set_status(t["status_settings"], ("gray85", "gray25")) 
-        elif page_id == "about": 
-            self.about_frame.pack(fill="both", expand=True) 
-            self._nav_btn_active(self.btn_about) 
-            t = TRANSLATIONS[self.language.get()]
-            self.set_status(t["status_about"], ("#e3f2fd", "#0d47a1")) 
-
+            return
+        if (self.processing or self.review_exporting or self.workspace.loading) and page_id != "workspace":
+            return
+        if page_id in ("1", "2", "3"):
+            self.workspace.set_action(page_id)
+            page_id = "workspace"
+        pages = {"workspace": self.workspace, "settings": self.settings_frame,
+                 "photo_trends": self.photo_trends_frame, "generate_images": self.image_generation_frame,
+                 "about": self.about_frame}
+        if page_id not in pages:
+            return
+        for frame in pages.values():
+            frame.pack_forget()
+        pages[page_id].pack(fill="both", expand=True)
+        self.current_page = page_id
+        self.sidebar.highlight(page_id)
+        if page_id == "photo_trends":
+            self.after_idle(self._resize_trends_columns)
 
     def _on_window_configure(self, event=None):
         if event is not None and event.widget is not self:
@@ -2517,11 +1765,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         else: 
             self.ui_queue.put(fn) 
 
-    def set_progress(self, value): 
-        def _update(): 
-            self.progress_bar.set(value) 
-            self.progress_label.configure(text=f"{int(value * 100)}%") 
-        self.run_on_ui(_update) 
+    def set_progress(self, value):
+        self.run_on_ui(lambda: self.workspace.progress.set(max(0, min(1, value))))
 
     def set_photo_progress(self, value): 
         def _update():
@@ -2529,45 +1774,15 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.photo_progress_label.configure(text=f"{int(value * 100)}%")
         self.run_on_ui(_update) 
 
-    def set_status(self, text, color=None): 
-        def _update(): 
-            self.status_badge.configure(text=text) 
-            if color: 
-                self.status_badge.configure(fg_color=color) 
-        self.run_on_ui(_update) 
+    def set_status(self, text, color=None):
+        self.run_on_ui(lambda: self.workspace.notice.configure(text=text))
 
-    def _on_log_mousewheel(self, event): 
-        if event.num == 4 or event.delta > 0: 
-            self.log_text.yview_scroll(-1, "units") 
-        else: 
-            self.log_text.yview_scroll(1, "units") 
-        return "break" 
+    def log(self, message):
+        def write():
+            self.activity_lines.append(str(message))
+            self.workspace.activity(message)
+        self.run_on_ui(write)
 
-    def _nav_btn_idle(self, btn): 
-        font_size = 14
-        btn.configure( 
-            fg_color="transparent", 
-            font=ctk.CTkFont(family="Segoe UI", size=font_size, weight="normal"), 
-        ) 
-
-    def _nav_btn_active(self, btn):
-        font_size = 14
-        btn.configure(
-            fg_color=(ACCENT_COLOR, ACCENT_HOVER),
-            text_color="white",
-            font=ctk.CTkFont(family="Segoe UI", size=font_size, weight="bold"),
-        )
-
-    def clear_log(self):
-        self.log_text.delete("1.0", tk.END)
-
-    def log(self, message): 
-        def _write(): 
-            self.log_text.insert(tk.END, f"{message}\n") 
-            self.log_text.see(tk.END) 
-        self.run_on_ui(_write) 
- 
- 
     def log_from_stdout(self, message): 
         cleaned = message.strip() 
         if cleaned: 
@@ -2601,115 +1816,14 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         lang = self.language.get()
         t = TRANSLATIONS[lang]
 
-        # 1. Window title
-        self.title(t["window_title"])
+        self.title("MicrostockForge v3")
+        self.sidebar.translate()
+        self.workspace.translate()
 
-        # 2. Sidebar elements
-        if hasattr(self, "logo_label") and self.logo_label:
-            pass # Logo image remains same
-        elif hasattr(self, "logo_text_label") and self.logo_text_label:
-            self.logo_text_label.configure(text=t["sidebar_title"])
-        
-        if hasattr(self, "logo_subtitle") and self.logo_subtitle:
-            self.logo_subtitle.configure(text=t["sidebar_subtitle"])
-            
-        self.btn_zveitsit.configure(text=t["menu_upscale"])
-        self.btn_metadata.configure(text=t["menu_metadata"])
-        self.btn_komplet.configure(text=t["menu_complete"])
-        self.btn_photo_trends.configure(text=t["menu_trends"])
-        self.btn_generate_images.configure(text=t["menu_generate"])
-        self.btn_nastaveni.configure(text=t["menu_settings"])
-        self.btn_about.configure(text=t["menu_about"])
-        self.version_label.configure(text=f"v{APP_VERSION} ({'EN' if lang == 'English' else 'CZ'})")
-
-        # 3. Work View (Zvětšení & Metadata)
-        if self.current_mode == "1":
-            self.work_title.configure(text=t["mode_upscale_only"])
-            self.set_status(t["status_upscale"], ("#d5e8f7", "#1e3a5f"))
-        elif self.current_mode == "2":
-            self.work_title.configure(text=t["mode_metadata_only"])
-            self.set_status(t["status_metadata"], ("#e8dff5", "#2d2440"))
-        elif self.current_mode == "3":
-            self.work_title.configure(text=t["mode_complete"])
-            self.set_status(t["status_complete"], ("#d5f0e0", "#1e3d2f"))
-
-        self.status_badge.configure(text=t["status_ready"])
-        self.f_card.update_title_and_subtitle(t["card_data_source_title"], t["card_data_source_sub"])
-        self.f_entry.configure(placeholder_text=t["placeholder_select_folder"])
-        self.f_btn.configure(text=t["btn_browse"])
-
-        self.upscale_settings_frame.update_title_and_subtitle(t["card_upscale_settings_title"], t["card_upscale_settings_sub"])
-        self.upscale_backend_work_card.update_title_and_subtitle(
-            t["card_direct_backend_title"], t["card_upscale_backend_sub"]
-        )
-        self.metadata_backend_work_card.update_title_and_subtitle(
-            t["card_direct_backend_title"], t["card_metadata_backend_sub"]
-        )
-        self.work_upscale_mode_label.configure(text=t["lbl_processing_mode"])
-        self.work_online_upscale_label.configure(text=t["lbl_online_model"])
-        self.work_metadata_mode_label.configure(text=t["lbl_processing_mode"])
-        self.work_offline_metadata_label.configure(text=t["lbl_offline_metadata_model"])
-        self.work_metadata_provider_label.configure(text=t["lbl_platform"])
-        self.work_metadata_model_label.configure(text=t["lbl_model"])
-        self.work_custom_model_label.configure(text=t["lbl_custom_model"])
-        self.work_custom_model_entry.configure(placeholder_text=t["placeholder_custom_model"])
-        self.complete_pipeline_card.update_title_and_subtitle(t["card_complete_pipeline"])
-        self.complete_create_check.configure(text=t["complete_create"])
-        self.complete_upscale_check.configure(text=t["complete_upscale"])
-        self.complete_metadata_check.configure(text=t["complete_metadata"])
-        self.complete_prompt_entry.configure(placeholder_text=t["complete_prompt"])
-        self.complete_metadata_custom_entry.configure(placeholder_text=t["placeholder_custom_model"])
-        self.lbl_engine.configure(text=t["lbl_compute_engine"])
-        
-        # Engine dropdown value mapping
-        curr_engine = self.compute_engine.get()
-        eng_val = "Auto"
-        if curr_engine in ["Auto", "Automaticky"]:
-            eng_val = "Auto"
-        elif curr_engine == "CUDA (Nvidia GPU)":
-            eng_val = "CUDA (Nvidia GPU)"
-        elif curr_engine == "CPU":
-            eng_val = "CPU"
-        elif curr_engine == "MPS (Apple)":
-            eng_val = "MPS (Apple)"
-        elif curr_engine == "NPU / AMD (DirectML)":
-            eng_val = "NPU / AMD (DirectML)"
-        
-        self.dropdown_engine.configure(values=t["opt_compute_engine"])
-        self.compute_engine.set(ENGINE_MAP[lang][eng_val])
-
-        self.lbl_umodel.configure(text=t["lbl_upscale_model"])
-        self.lbl_multiplier.configure(text=t["lbl_upscale_multiplier"])
-        self.entry_multiplier.configure(placeholder_text=t["placeholder_multiplier"])
-        
-        self.lbl_tile.configure(text=t["lbl_tile_size"])
-        curr_tile = self.tile_size.get()
-        tile_key = "256"
-        if "128" in curr_tile:
-            tile_key = "128"
-        elif "512" in curr_tile:
-            tile_key = "512"
-        self.dropdown_tile.configure(values=t["opt_tile_size"])
-        self.tile_size.set(TILE_MAP[lang][tile_key])
-
-        self.lbl_face.configure(text=t["lbl_face_fix"])
-        self.checkbox_limit_size.configure(text=t["lbl_limit_file_size"])
-        
-        if self.processing:
-            self.start_btn.configure(text=t["btn_working"])
-        else:
-            self.start_btn.configure(text=t["btn_start_action"])
-        if hasattr(self, "stop_btn"):
-            self.stop_btn.configure(
-                text=t["btn_stopping"] if self.processing and self.stop_event.is_set() else t["btn_stop"]
-            )
-        if hasattr(self, "queue_button"):
-            self.queue_button.configure(text=t["btn_queue"])
-
-        self.log_card.update_title_and_subtitle(t["card_activity_log_title"], t["card_activity_log_sub"])
-        
-        if hasattr(self, "clear_log_btn") and self.clear_log_btn:
-            self.clear_log_btn.configure(text=t["btn_clear_log"])
+        engine = canonical_compute_engine(self.compute_engine.get())
+        self.compute_engine.set(ENGINE_MAP[lang].get(engine, ENGINE_MAP[lang]["Auto"]))
+        tile = next((size for size in ("128", "512") if size in self.tile_size.get()), "256")
+        self.tile_size.set(TILE_MAP[lang][tile])
 
         # 4. Settings View
         self.sett_title.configure(text=t["settings_title"])
@@ -2718,16 +1832,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.lbl_key.configure(text=t["lbl_api_key"])
         self.entry_key.configure(placeholder_text=t["placeholder_api_key"])
 
-        self.model_card.update_title_and_subtitle(t["card_model_config_title"])
+        self.model_card.update_title_and_subtitle("Model pro trendy fotobank" if lang == "Čeština" else "Stock trends model")
+        self.stability_caption.configure(text="Stability AI · API klíč" if lang == "Čeština" else "Stability AI · API key")
         self.lbl_model.configure(text=t["lbl_model"])
         self.lbl_custom_model.configure(text=t["lbl_custom_model"])
         self.entry_custom_model.configure(placeholder_text=t["placeholder_custom_model"])
-        self.backend_card.update_title_and_subtitle(t["card_backend_title"])
-        self.lbl_metadata_mode.configure(text=t["lbl_metadata_mode"])
-        self.lbl_offline_metadata_model.configure(text=t["lbl_offline_metadata_model"])
-        self.lbl_stability_key.configure(text=t["lbl_stability_key"])
-        self.lbl_upscale_mode.configure(text=t["lbl_upscale_mode"])
-        
         if hasattr(self, "lang_card") and self.lang_card:
             self.lang_card.update_title_and_subtitle(t["card_app_settings_title"])
         if hasattr(self, "lbl_language") and self.lbl_language:
@@ -2790,7 +1899,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.card_app.update_title_and_subtitle(t["card_app_title"], t["card_app_sub"])
         
         self.lbl_app_info.configure(text=(
-            f"{t['about_app_name']}: MicrostockForge – {'Automation Engine' if lang == 'English' else 'Automatizační nástroj'}\n"
+            f"{t['about_app_name']}: MicrostockForge\n"
             f"{t['about_app_version']}: {APP_VERSION}\n"
             f"{t['about_app_author']}: {APP_AUTHOR}\n"
             f"{t['about_app_face']}: GFPGAN v1.4 (Clean Arch)\n"
@@ -2964,49 +2073,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.log(f"[!] Cannot read folder: {ex}")
             return [] 
  
-    def open_queue_window(self):
-        if self.processing or self.generating_images or self.review_exporting:
-            if self.batch_queue is not None:
-                if self.queue_window is None or not self.queue_window.winfo_exists():
-                    self.queue_window = QueueWindow(self)
-                self.queue_window.show()
-            return
-        folder = Path(self.selected_folder.get()) if self.selected_folder.get() else None
-        if folder is None or not folder.is_dir():
-            self.log(f"[!] {self.t('msg_error_folder')}")
-            return
-        if self.queue_window is not None and self.queue_window.winfo_exists():
-            if not self.queue_window.discard():
-                return
-        try:
-            options = self.processing_options()
-            options["mode"] = "3" if self.current_mode == "3" else "2"
-            self.batch_queue = BatchQueue.open_gallery(folder, options, self.collect_image_files(folder),
-                                                       current=self.batch_queue)
-        except Exception as exc:
-            messagebox.showerror("Metadata", str(exc))
-            return
-        if self.queue_window is None or not self.queue_window.winfo_exists():
-            self.queue_window = QueueWindow(self)
-        else:
-            self.queue_window.reset_view()
-        self.queue_window.show()
-
-    def _previous_batch(self, folder):
-        """The batch whose hand-written metadata a new batch of ``folder`` should keep."""
-        try:
-            folder = Path(folder).resolve()
-            job = self.batch_queue
-            saved = job.path if job is not None and Path(job.data["folder"]).resolve() == folder else BatchQueue.latest(folder)
-            if saved:
-                previous = BatchQueue.load(saved)
-                previous.add_files(self.collect_image_files(folder))
-                previous.sync_folder_metadata()
-                return previous
-        except Exception as exc:
-            self.log(f"[!] Cannot read the previous batch: {exc}")
-            return None
-
     def processing_options(self):
         return {
             "mode": self.current_mode,
@@ -3041,19 +2107,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "stability_api_key": self.stability_api_key.get(),
         }
 
-    def start_processing_thread(self, options=None):
+    def start_processing_thread(self, options):
         if self.processing or self.generating_images or self.review_exporting:
             return
-        if options is None:
-            if not self.selected_folder.get() or not os.path.exists(
-                self.selected_folder.get()
-            ):
-                self.log(f"[!] {self.t('msg_error_folder')}")
-                return
-            if self.queue_window is not None and self.queue_window.winfo_exists() and self.queue_window.dirty:
-                messagebox.showerror("Metadata", "Apply editor changes before starting. / Před spuštěním použijte změny v editoru.")
-                return
-            options = self.processing_options()
         required = []
         if options["mode"] == "2" and options["metadata_mode"] == "Online":
             required.append(options["provider"])
@@ -3061,58 +2117,58 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             required.append("Stability AI")
         if options["mode"] == "3":
             if not any((options["complete_create_enabled"], options["complete_upscale_enabled"], options["complete_metadata_enabled"])):
-                self.log("[!] Enable at least one Complete Process stage.")
+                self.log("Zapněte alespoň jeden krok procesu." if options["language"] == "Čeština" else "Enable at least one processing stage.")
                 return
             if options["complete_create_enabled"]:
                 if not options["complete_create_prompt"]:
-                    self.log("[!] Complete Process image creation needs a text prompt.")
+                    self.log("Zadejte popis obrázku pro generování." if options["language"] == "Čeština" else "Enter a prompt for image creation.")
                     return
                 if options["complete_create_mode"] == "Online":
                     required.append(self._split_profile(options["complete_create_model"])[0])
             if options["complete_upscale_enabled"] and options["complete_upscale_mode"] == "Online":
                 required.append("Stability AI")
-            if options["complete_metadata_enabled"] and options["complete_metadata_mode"] == "Online":
+            needs_metadata = options["complete_metadata_enabled"]
+            if options.get("_workspace") and not options.get("_regenerate") and not options["complete_create_enabled"]:
+                ids = set(options.get("_selected", ()))
+                needs_metadata = needs_metadata and any(
+                    i["id"] in ids and not (i.get("metadata") or i.get("draft"))
+                    for i in self.batch_queue.data["items"])
+            if needs_metadata and options["complete_metadata_mode"] == "Online":
                 if options["complete_metadata_model"].endswith(" | Custom model...") and not options["custom_model"]:
                     self.log(f"[!] {self.t('msg_error_custom_model')}")
                     return
                 required.append(self._split_profile(options["complete_metadata_model"], options["provider"])[0])
         missing = [provider for provider in dict.fromkeys(required) if not self._provider_key(provider)]
         if missing:
-            self.log(f"[!] Missing API key(s) in Settings: {', '.join(missing)}")
+            self.log(("Doplňte API klíč v Nastavení: " if options["language"] == "Čeština" else "Add API key in Settings: ") + ", ".join(missing))
             return
 
         try:
             if options.get("_batch_path"):
                 job = BatchQueue.load(options["_batch_path"])
-                if job.data.get("creation") == "running":
+                if job.data.get("creation") == "running" and options.get("_workspace"):
+                    if options["complete_create_enabled"] and not messagebox.askyesno(
+                            "MicrostockForge v3",
+                            "Předchozí tvorba byla přerušena. Opravdu vytvořit další obrázek?\n"
+                            "Previous creation was interrupted. Create another image?", parent=self):
+                        return
+                elif job.data.get("creation") == "running":
                     raise ValueError("Image creation was interrupted. Check the source folder before starting a new batch. / Tvorba obrázku byla přerušena. Před novou dávkou zkontrolujte zdrojovou složku.")
-            else:
-                files = self.collect_image_files(options["folder"])
-                creates_image = options["mode"] == "3" and options["complete_create_enabled"]
-                if not files and not creates_image:
-                    self.log(f"[!] {self.t('msg_no_images')}")
-                    return
-                job = None
-                if options["mode"] != "1":
-                    job = BatchQueue.create(options["folder"], options, files,
-                                            inherit=self._previous_batch(options["folder"]))
-                    options["_batch_path"] = str(job.path)
-            if job is not None:
                 self.batch_queue = job
         except Exception as exc:
             messagebox.showerror("Batch / Dávka", str(exc))
             return
 
+        # Drop retired Tk widgets on their owning thread before the AI libraries collect memory.
+        gc.collect()
         self.processing = True
         self.stop_event.clear()
         self.set_status(self.t("status_processing"), ("#fdebd0", "#4a3b1e"))
-        self.run_on_ui(lambda: self.start_btn.configure(
-            state="disabled", text=self.t("btn_working"), fg_color="gray"
-        ))
-        self.run_on_ui(lambda: self.stop_btn.configure(state="normal", text=self.t("btn_stop")))
+        self.workspace.progress.set(0)
         threading.Thread(target=self.process_worker, args=(options,), daemon=True).start()
 
     def _load_upscale_engines(self, options, upscale_model_choice):
+        from upscale_runtime import torch, RealESRGANer, RRDBNet, SRVGGNetCompact, GFPGANer
         selected_engine = options["compute_engine"]
         target_device = "cpu"
         use_half = False
@@ -3323,7 +2379,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         except ValueError: 
             multiplier_val = 2.0 
 
-        if use_create and (batch is None or batch.data["creation"] != "done"):
+        selected = options.get("_selected")
+        if use_create and (options.get("_workspace") or batch is None or batch.data["creation"] != "done"):
             creation_finished = False
             try:
                 if batch is not None:
@@ -3338,7 +2395,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         self.image_generator = OfflineImageGenerator(logger=self.log)
                     create_source = OFFLINE_IMAGE_MODELS.get(create_model, create_model)
                     create_width, create_height = recommended_dimensions(create_source)
-                    self.image_generator.generate(
+                    created = self.image_generator.generate(
                         prompt=prompt,
                         model_source=create_source,
                         output_dir=folder,
@@ -3363,10 +2420,16 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     )
                     target = unique_output_path(folder, prompt)
                     image.save(target, "JPEG", quality=100, subsampling=0, dpi=(300, 300))
+                    created = [target]
                     self.log(f"   [OK] Created: {target}")
                 creation_finished = True
                 if batch is not None:
-                    batch.add_files(self.collect_image_files(folder))
+                    if options.get("_workspace"):
+                        batch.add_files(created)
+                        sources = {str(Path(p).resolve()) for p in created}
+                        selected = [*(selected or []), *(i["id"] for i in batch.data["items"] if i["source"] in sources)]
+                    else:
+                        batch.add_files(self.collect_image_files(folder))
                     batch.data["creation"] = "done"
                     batch.save()
             except Exception as exc:
@@ -3386,7 +2449,20 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             return
 
         if batch is not None:
-            states = batch.states(options.get("_selected"), require_upscale=use_upscale)
+            states = batch.states(selected, require_upscale=use_upscale)
+            if options.get("_workspace"):
+                upscale_profile = [upscale_mode, upscale_model_choice, multiplier_val,
+                                   options["face_fix_weight"], options["limit_file_size"]]
+                for state in states:
+                    if state.get("blocked"):
+                        continue
+                    if use_upscale and state.get("output") and state.get("upscale_profile") != upscale_profile:
+                        # Reuse identical completed pixels on retry. Changed settings start from the source.
+                        state.update(output=None, target=None, done=False)
+                    elif use_metadata and not state.get("metadata"):
+                        state["done"] = False
+                    if state.get("draft") and not options.get("_regenerate"):
+                        state["_keep_draft"] = True
             for state in states:
                 if (use_upscale and not options.get("_regenerate") and state.get("metadata")
                         and state["output"] is None and not state.get("_restore") and not state.get("blocked")):
@@ -3460,16 +2536,19 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 self.log(f"   [OK] Saved safely to: {output}")
             else:
                 output = prepare(state["source"])
-            checkpoint(state, output=output, status="prepared", error="")
+            ready = {"output": output, "status": "prepared", "error": ""}
+            if batch is not None and options.get("_workspace") and use_upscale:
+                ready["upscale_profile"] = upscale_profile
+            checkpoint(state, **ready)
 
         def process_one(state):
             if state["done"] or state.get("blocked") or state["output"] is None or self.stop_event.is_set():
                 return
             current_file = state["output"]
 
-            if state.get("metadata") and not options.get("_regenerate"):
+            if (state.get("metadata") or state.get("_keep_draft")) and not options.get("_regenerate"):
                 # Preparing this job's pixels keeps text already available in the gallery.
-                checkpoint(state, done=True, status="review", error="")
+                checkpoint(state, done=True, status="draft" if state.get("_keep_draft") else "review", error="")
                 return
 
             if use_metadata: 
@@ -3496,7 +2575,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     title, description, keywords = parse_metadata_response(raw_ai)
                     metadata = clean_metadata(title, description, keywords)
                     record = {"filename": str(current_file), **metadata}
-                    checkpoint(state, metadata=metadata, done=True, status="review", error="", manual=False)
+                    checkpoint(state, metadata=metadata, draft=None, done=True, status="review", error="", manual=False)
                 else:
                     record = self.gui_write_metadata(current_file, raw_ai)
                 if not record:
@@ -3591,7 +2670,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 if not state["done"] and state.get("status") in {"preparing", "metadata"}:
                     checkpoint(state, status=idle_status(state))
             batch.save()
-            self.log("Review metadata in Images & metadata, then save JPG + CSV. / Zkontrolujte metadata v okně Obrázky a metadata a poté uložte JPG + CSV.")
+            self.log("Review metadata in the library before exporting. / Před exportem zkontrolujte metadata v knihovně.")
         if metadata_records and batch is None:
             try:
                 stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -3678,6 +2757,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                                 f"Upscaling resolution ({upscale_multiplier}x) and fixing faces..."
                             )
                             # Real-ESRGAN and GFPGAN use OpenCV BGR arrays.
+                            import numpy as np
+                            from upscale_runtime import torch, GFPGANer
                             input_bgr = np.array(img_rgb)[:, :, ::-1]
                             try:
                                 output_bgr, _ = upsampler.enhance(
@@ -3975,7 +3056,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         if not self.processing or self.stop_event.is_set():
             return
         self.stop_event.set()
-        self.stop_btn.configure(state="disabled", text=self.t("btn_stopping"))
+        self.workspace.stop.configure(state="disabled")
         self.log(self.t("log_stop_requested"))
 
     def _pause(self, seconds):
@@ -3983,29 +3064,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         return not self.stop_event.wait(max(0.0, float(seconds)))
 
     def reset_ui(self, success=False): 
-        mode_status = { 
-            "1": ("status_upscale", ("#d5e8f7", "#1e3a5f")), 
-            "2": ("status_metadata", ("#e8dff5", "#2d2440")), 
-            "3": ("status_complete", ("#d5f0e0", "#1e3d2f")), 
-        } 
+        def finish():
+            self.processing = False
+            self.workspace.finished(success)
+        self.run_on_ui(finish)
 
-        def _do(): 
-            self.processing = False 
-            self.start_btn.configure( 
-                state="normal", text=self.t("btn_start_action"), fg_color=ACCENT_GREEN 
-            ) 
-            self.stop_btn.configure(state="disabled", text=self.t("btn_stop"))
-            if self.queue_window is not None and self.queue_window.winfo_exists():
-                self.queue_window.sync()
-            if success: 
-                self.status_badge.configure(text=self.t("status_done"), fg_color=("#d5f5e3", "#1e4d33")) 
-            elif self.current_mode in mode_status: 
-                key, color = mode_status[self.current_mode] 
-                self.status_badge.configure(text=self.t(key), fg_color=color) 
-            else: 
-                self.status_badge.configure(text=self.t("status_ready"), fg_color=("gray85", "gray25")) 
-        self.run_on_ui(_do) 
- 
     def start_photo_trends_thread(self): 
         if self.processing: 
             return 

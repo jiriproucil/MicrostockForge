@@ -1,6 +1,7 @@
 """Run the real worker methods with inert AI/UI dependencies (no GPU or downloads)."""
 import ast
 import gc
+import sys
 import threading
 import time
 import unittest
@@ -232,9 +233,9 @@ class WorkflowTests(unittest.TestCase):
             self.app.stop_event.set()
             return Resource()
         face_loader = Mock()
-        with patch.dict(loader.__globals__, {
-            "RRDBNet": Mock(), "RealESRGANer": load_upscale, "GFPGANer": face_loader,
-        }):
+        runtime = SimpleNamespace(torch=Mock(), RRDBNet=Mock(), SRVGGNetCompact=Mock(),
+                                  RealESRGANer=load_upscale, GFPGANer=face_loader)
+        with patch.dict(sys.modules, {"upscale_runtime": runtime}):
             upscale, face = loader(self.app, self.options, "RealESRGAN_x2plus")
         self.assertIsInstance(upscale, Resource)
         self.assertIsNone(face)

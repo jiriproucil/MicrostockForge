@@ -13,15 +13,10 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageCms
 
-from scripts.capture_screenshots import install_inert_inference_imports
-
-
 class ImageOutputTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with patch.dict(sys.modules):
-            install_inert_inference_imports()
-            import app
+        import app
         cls.module = app
         cls.methods = app.FinalStockAIEnhancerApp
 

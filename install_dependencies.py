@@ -1,4 +1,4 @@
-"""First-run dependency installer for MicrostockForge 2.1.
+"""First-run dependency installer for MicrostockForge v3.
 
 Run this script only from the private virtual environment created by Start.bat
 or Start.command or Start.sh. Model weights are intentionally downloaded later, when the
@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 APP_DIR = Path(__file__).resolve().parent
-READY_MARKER = APP_DIR / ".microstockforge-2.1-platforms-ready"
+READY_MARKER = APP_DIR / ".microstockforge-3-runtime-ready"
 REQUIREMENTS = APP_DIR / "requirements.txt"
 MIN_PYTHON = (3, 10)
 MAX_PYTHON = (3, 13)
@@ -114,7 +114,7 @@ def verify_runtime() -> str:
 
 
 def main() -> int:
-    print("MicrostockForge 2.1 — first-run setup")
+    print("MicrostockForge v3 — first-run setup")
     if sys.version_info < MIN_PYTHON or sys.version_info >= MAX_PYTHON:
         print(
             "ERROR: Python 3.10, 3.11 or 3.12 is required. "

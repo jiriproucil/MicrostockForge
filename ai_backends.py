@@ -1,4 +1,4 @@
-"""Online and offline AI backends used by MicrostockForge 2.1."""
+"""Online and offline AI backends used by MicrostockForge."""
 
 from __future__ import annotations
 

@@ -1,15 +1,18 @@
 """Scrollable thumbnail gallery with stable image IDs and extended selection."""
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 
 from PIL import Image, ImageOps, ImageTk
+from pathlib import Path
+from microstock_utils import RAW_EXTENSIONS
 
 
 class ThumbnailGallery(tk.Canvas):
     def __init__(self, master, *, scale=1.0, dark=True, **kwargs):
         self.dark = dark
         self.scale = scale
-        self.background = "#18212f" if dark else "#edf2f7"
+        self.background = "#171c22" if dark else "#edf2f7"
         super().__init__(master, background=self.background, highlightthickness=0,
                          takefocus=True, **kwargs)
         self.rows = {}
@@ -17,8 +20,12 @@ class ThumbnailGallery(tk.Canvas):
         self.anchor_id = None
         self.focused_id = None
         self.cache = OrderedDict()
+        self.workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="thumbnail")
+        self.requests = {}
+        self.poll_id = None
         self.columns = 1
-        self.cell_width, self.cell_height = int(180 * scale), int(170 * scale)
+        self.min_cell_width, self.cell_height = int(162 * scale), int(167 * scale)
+        self.cell_width = self.min_cell_width
         self.pending_draw = None
         self.bind("<Configure>", self._schedule_draw)
         self.bind("<Button-1>", self._click)
@@ -34,14 +41,16 @@ class ThumbnailGallery(tk.Canvas):
     def set_theme(self, dark):
         if dark != self.dark:
             self.dark = dark
-            self.background = "#18212f" if dark else "#edf2f7"
+            self.background = "#171c22" if dark else "#edf2f7"
             self.configure(background=self.background)
             self._schedule_draw()
 
     def _destroy(self, event):
-        if event.widget is self and self.pending_draw is not None:
-            self.after_cancel(self.pending_draw)
-            self.pending_draw = None
+        if event.widget is self:
+            for timer in (self.pending_draw, self.poll_id):
+                if timer is not None:
+                    self.after_cancel(timer)
+            self.workers.shutdown(wait=False, cancel_futures=True)
 
     def get_children(self):
         return tuple(self.rows)
@@ -149,6 +158,30 @@ class ThumbnailGallery(tk.Canvas):
         if self.pending_draw is None:
             self.pending_draw = self.after_idle(self._draw)
 
+    @staticmethod
+    def preview_image(path, size):
+        if Path(path).suffix.lower() in RAW_EXTENSIONS:
+            import io
+            import rawpy
+            with rawpy.imread(str(path)) as raw:
+                try:
+                    thumb = raw.extract_thumb()
+                    if thumb.format == rawpy.ThumbFormat.JPEG:
+                        with Image.open(io.BytesIO(thumb.data)) as source:
+                            image = ImageOps.exif_transpose(source).convert("RGB")
+                    else:
+                        image = Image.fromarray(thumb.data)
+                except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError):
+                    image = Image.fromarray(raw.postprocess(half_size=True, use_camera_wb=True))
+        else:
+            with Image.open(path) as source:
+                source.draft("RGB", size)
+                image = ImageOps.exif_transpose(source)
+                image.thumbnail(size)
+                return image.convert("RGB")
+        image.thumbnail(size)
+        return image.convert("RGB")
+
     def _thumbnail(self, ident):
         if ident in self.cache:
             self.cache.move_to_end(ident)
@@ -156,30 +189,54 @@ class ThumbnailGallery(tk.Canvas):
         path = self.rows[ident]["path"]
         if not path:
             return None
-        try:
-            size = (int(158 * self.scale), int(108 * self.scale))
-            with Image.open(path) as source:
-                source.draft("RGB", size)
-                thumbnail = ImageOps.exif_transpose(source)
-                thumbnail.thumbnail(size)
-                photo = ImageTk.PhotoImage(thumbnail.convert("RGB"), master=self)
-        except Exception:
-            photo = None
-        self.cache[ident] = photo
+        if ident not in self.requests:
+            size = (max(1, self.cell_width - int(18 * self.scale)), int(104 * self.scale))
+            future = self.workers.submit(self.preview_image, path, size)
+            self.requests[ident] = (path, self.cell_width, future)
+        if self.poll_id is None:
+            self.poll_id = self.after(40, self._collect)
+        return None
+
+    def _collect(self):
+        self.poll_id = None
+        changed = False
+        for ident, (path, width, future) in list(self.requests.items()):
+            if not future.done():
+                continue
+            del self.requests[ident]
+            if self.rows.get(ident, {}).get("path") != path or width != self.cell_width:
+                changed = True
+                continue
+            try:
+                self.cache[ident] = ImageTk.PhotoImage(future.result(), master=self)
+            except Exception:
+                self.cache[ident] = None
+            changed = True
         while len(self.cache) > 128:
             self.cache.popitem(last=False)
-        return photo
+        if self.requests:
+            self.poll_id = self.after(40, self._collect)
+        if changed:
+            self._schedule_draw()
 
     def _draw(self):
         self.pending_draw = None
         super().delete("all")
-        self.columns = max(1, self.winfo_width() // self.cell_width)
+        self.columns = max(1, self.winfo_width() // self.min_cell_width)
+        width = max(1, self.winfo_width() // self.columns)
+        if width != self.cell_width:
+            self.cell_width = width
+            self.cache.clear()
         ids = self.get_children()
         total_rows = (len(ids) + self.columns - 1) // self.columns
         self.configure(scrollregion=(0, 0, self.columns * self.cell_width, total_rows * self.cell_height),
                        yscrollincrement=max(1, self.cell_height // 3))
         first = max(0, int(self.canvasy(0) // self.cell_height))
         last = min(total_rows, int(self.canvasy(self.winfo_height()) // self.cell_height) + 1)
+        visible = set(ids[first * self.columns:last * self.columns])
+        for ident in self.requests.keys() - visible:
+            if self.requests[ident][2].cancel():
+                del self.requests[ident]
         dark = self.dark
         for index in range(first * self.columns, min(len(ids), last * self.columns)):
             ident = ids[index]
@@ -187,8 +244,8 @@ class ThumbnailGallery(tk.Canvas):
             pad = int(5 * self.scale)
             selected = ident in self.selected
             self.create_rectangle(x + pad, y + pad, x + self.cell_width - pad, y + self.cell_height - pad,
-                                  fill=("#21436b" if dark else "#dbeafe") if selected else ("#263344" if dark else "#ffffff"),
-                                  outline="#60a5fa" if selected else ("#3b4758" if dark else "#d5deea"), width=2 if selected else 1)
+                                  fill=("#372f27" if dark else "#fff3dd") if selected else ("#242a31" if dark else "#ffffff"),
+                                  outline="#ffae58" if selected else ("#333a44" if dark else "#d5deea"), width=2 if selected else 1)
             photo = self._thumbnail(ident)
             center = x + self.cell_width / 2
             if photo:
@@ -198,8 +255,9 @@ class ThumbnailGallery(tk.Canvas):
                                  font=("Segoe UI", -int(32 * self.scale)))
             name, status, error = self.rows[ident]["values"]
             label = name if len(name) <= 23 else name[:20] + "…"
-            self.create_text(center, y + 128 * self.scale, text=label, fill="#f1f5f9" if dark else "#172033",
+            left = x + int(12 * self.scale)
+            self.create_text(left, y + 128 * self.scale, anchor="w", text=label, fill="#f1f5f9" if dark else "#172033",
                              font=("Segoe UI", -int(13 * self.scale)))
-            self.create_text(center, y + 150 * self.scale, text=("⚠ " if error else "") + status,
-                             fill=("#fca5a5" if dark else "#b91c1c") if error else ("#bfdbfe" if dark else "#526176"), width=self.cell_width - 12,
+            self.create_text(left, y + 148 * self.scale, anchor="w", text=("!  " if error else "") + status,
+                             fill=("#fca5a5" if dark else "#b91c1c") if error else ("#b4bfca" if dark else "#526176"), width=self.cell_width - 12,
                              font=("Segoe UI", -int(11 * self.scale)))

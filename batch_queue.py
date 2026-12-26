@@ -10,6 +10,7 @@ import shutil
 import threading
 import time
 import uuid
+from version import APP_VERSION
 from pathlib import Path
 
 from microstock_utils import (RAW_EXTENSIONS, profiled_rgb, publish_new_file, safe_output_path,
@@ -50,11 +51,11 @@ class BatchQueue:
     def create(cls, folder, options, files, inherit=None):
         folder = Path(folder).resolve()
         identifier = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
-        path = folder / ".microstockforge" / (identifier + ".json")
+        path = folder / ".microstockforge-v3" / (identifier + ".json")
         safe_options = {k: v for k, v in options.items()
                         if not k.startswith("_") and "key" not in k.lower() and "token" not in k.lower()}
         safe_options["folder"] = str(folder)
-        job = cls(path, {"schema": 1, "version": "2.3", "folder": str(folder),
+        job = cls(path, {"schema": 1, "version": APP_VERSION, "folder": str(folder),
                          "options": safe_options, "creation": "pending", "items": [], "exports": []})
         job.add_files(files)
         if inherit is not None:
@@ -99,13 +100,13 @@ class BatchQueue:
         # The batch file lives in <folder>/.microstockforge. When the folder was moved
         # or renamed, follow it instead of pointing at the old location.
         location = Path(path).resolve().parent
-        if location.name == ".microstockforge" and location.parent != folder:
+        if location.name == ".microstockforge-v3" and location.parent != folder:
             actual = location.parent
             for item in data["items"]:
                 item["source"] = str(actual / Path(item["source"]).name)
                 for field in ("output", "target"):
                     if item.get(field):
-                        item[field] = str(actual / "JPG" / Path(item[field]).name)
+                        item[field] = str(actual / "JPG-v3" / Path(item[field]).name)
             data["folder"] = data["options"]["folder"] = str(actual)
             folder = actual
         ids = set()
@@ -122,7 +123,7 @@ class BatchQueue:
             if item.get("preparation") and not re.fullmatch("[0-9a-f]{32}", item["preparation"]):
                 raise ValueError("Invalid batch preparation ID.")
             for field in ("output", "target"):
-                if item.get(field) and Path(item[field]).resolve().parent != folder / "JPG":
+                if item.get(field) and Path(item[field]).resolve().parent != folder / "JPG-v3":
                     raise ValueError("Batch output must be in its JPG folder.")
             path_claim = item.get("output") or item.get("target")
             if path_claim:
@@ -167,7 +168,7 @@ class BatchQueue:
         if not rows:
             return False
         best = {key: row for key, row in rows.items() if row.get("metadata")}
-        for path in (folder / ".microstockforge").glob("*.json"):
+        for path in (folder / ".microstockforge-v3").glob("*.json"):
             if path == self.path:
                 continue
             try:
@@ -205,7 +206,7 @@ class BatchQueue:
     @staticmethod
     def latest(folder, mode=None):
         """Newest batch file of the folder; with ``mode`` the newest one of that mode."""
-        files = sorted((Path(folder) / ".microstockforge").glob("*.json"),
+        files = sorted((Path(folder) / ".microstockforge-v3").glob("*.json"),
                        key=lambda p: p.stat().st_mtime_ns, reverse=True)
         if mode is None:
             return files[0] if files else None
@@ -279,7 +280,7 @@ class BatchQueue:
         return target
 
     def prepare_output(self, state, prepare, *, upscale=False):
-        directory = Path(self.data["folder"]) / "JPG"
+        directory = Path(self.data["folder"]) / "JPG-v3"
         directory.mkdir(exist_ok=True)
         if state.get("preparation"):
             staged = directory / f".{state['preparation']}.prepared"
@@ -327,7 +328,7 @@ class BatchQueue:
                 if selected is not None and item["id"] not in selected:
                     continue
                 if item.get("preparation"):
-                    staged = Path(self.data["folder"]) / "JPG" / f".{item['preparation']}.prepared"
+                    staged = Path(self.data["folder"]) / "JPG-v3" / f".{item['preparation']}.prepared"
                     self._finish_preparation(item, staged)
                 if require_upscale and item.get("output") and Path(item["output"]).is_file():
                     kind = item.get("output_kind")
@@ -440,11 +441,11 @@ class BatchQueue:
             for item in items:
                 try:
                     if not item.get("output") and (item.get("manual") or item.get("shared_metadata")):
-                        if item.get("shared_metadata") and fingerprint(item["source"]) != item["fingerprint"]:
+                        if fingerprint(item["source"]) != item["fingerprint"]:
                             raise ValueError("Source changed / Zdroj se změnil")
                         self.prepare_manual_output(item, prepare)
                     target = Path(item["output"])
-                    if target.resolve().parent != Path(self.data["folder"]).resolve() / "JPG":
+                    if target.resolve().parent != Path(self.data["folder"]).resolve() / "JPG-v3":
                         raise ValueError("Invalid output path")
                     if not target.is_file():
                         raise FileNotFoundError(
@@ -469,7 +470,7 @@ class BatchQueue:
             if not records:
                 self.save()
                 raise first_error
-            paths = write_stock_csv_files(records, Path(self.data["folder"]) / "JPG", time.strftime("%Y%m%d-%H%M%S"))
+            paths = write_stock_csv_files(records, Path(self.data["folder"]) / "JPG-v3", time.strftime("%Y%m%d-%H%M%S"))
             for item in exported:
                 if item["done"]:
                     item.update(status="exported", error="")

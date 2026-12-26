@@ -19,3 +19,4 @@ sentencepiece>=0.2
 invisible-watermark>=0.2
 bitsandbytes>=0.45; platform_system == "Windows" or platform_system == "Linux"
 
+filelock>=3.12

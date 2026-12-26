@@ -2,6 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
+if exist "venv\Scripts\python.exe" goto :runtime
+
 set "PYTHON_CMD="
 for %%V in (3.11 3.12 3.10) do (
   if not defined PYTHON_CMD (
@@ -27,7 +29,8 @@ if not exist "venv\Scripts\python.exe" (
   if errorlevel 1 goto :failed
 )
 
-if not exist ".microstockforge-2.1-platforms-ready" (
+:runtime
+if not exist ".microstockforge-3-runtime-ready" (
   "venv\Scripts\python.exe" install_dependencies.py
   if errorlevel 1 goto :failed
 )

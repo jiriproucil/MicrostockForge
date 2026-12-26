@@ -16,6 +16,12 @@ RAW_EXTENSIONS = {
 }
 
 
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp",
+    ".heic", ".heif",
+} | RAW_EXTENSIONS
+
+
 def release_accelerator_memory() -> None:
     """Collect released models before returning unused CUDA/MPS memory."""
     import gc
@@ -36,7 +42,7 @@ def release_accelerator_memory() -> None:
 def safe_output_path(source_path: str | Path) -> Path:
     """Return a non-existing JPG output path without touching the source file."""
     source = Path(source_path)
-    output_dir = source.parent / "JPG"
+    output_dir = source.parent / "JPG-v3"
     output_dir.mkdir(exist_ok=True)
 
     safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "_", source.stem).strip("_") or "image"

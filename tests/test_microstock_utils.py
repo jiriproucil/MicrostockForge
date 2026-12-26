@@ -60,7 +60,7 @@ class SafeOutputPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "photo.png"
             source.touch()
-            output_dir = Path(tmp) / "JPG"
+            output_dir = Path(tmp) / "JPG-v3"
             output_dir.mkdir()
             (output_dir / "photo.jpg").touch()
             (output_dir / "photo__png.jpg").touch()
