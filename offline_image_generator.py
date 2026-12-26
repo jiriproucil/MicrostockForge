@@ -14,7 +14,37 @@ from typing import Callable
 
 DEFAULT_MODEL = "stabilityai/stable-diffusion-xl-base-1.0"
 TURBO_MODEL = "stabilityai/sdxl-turbo"
+FLUX_SCHNELL_MODEL = "black-forest-labs/FLUX.1-schnell"
+FLUX_4BIT_PREFIX = "flux-bnb4://"
 SUPPORTED_DEVICES = ("auto", "cuda", "mps", "cpu")
+
+
+def split_model_profile(model_source: str) -> tuple[str, bool]:
+    """Return the real model ID and whether the FLUX bitsandbytes profile was selected."""
+    source = (model_source or "").strip()
+    if source.startswith(FLUX_4BIT_PREFIX):
+        return source[len(FLUX_4BIT_PREFIX):], True
+    return source, False
+
+
+def is_flux_model(model_source: str) -> bool:
+    source, _ = split_model_profile(model_source)
+    return "flux.1-schnell" in source.casefold()
+
+
+def recommended_dimensions(model_source: str) -> tuple[int, int]:
+    """Return a safe native square size for a bundled generation model."""
+    normalized = split_model_profile(model_source)[0].casefold()
+    if "flux.1-schnell" in normalized:
+        return 1024, 1024
+    if "stable-diffusion-xl-base" in normalized:
+        return 1024, 1024
+    if any(
+        marker in normalized
+        for marker in ("turbo", "stable-diffusion-v1-5", "realistic_vision", "dreamshaper")
+    ):
+        return 512, 512
+    return 1024, 1024
 
 
 def choose_device(
@@ -118,34 +148,119 @@ class OfflineImageGenerator:
 
     def _load_pipeline(self, model_source: str, device: str, offline_only: bool):
         torch, pipeline_class = self._import_runtime()
-        source = str(Path(model_source).expanduser()) if Path(model_source).expanduser().exists() else model_source.strip()
+        profile_source, flux_4bit = split_model_profile(model_source)
+        source = (
+            str(Path(profile_source).expanduser())
+            if Path(profile_source).expanduser().exists()
+            else profile_source
+        )
         if not source:
             raise ValueError("Enter a Hugging Face model ID or a local model folder.")
+
+        flux_model = is_flux_model(source)
+        if flux_4bit and not flux_model:
+            raise ValueError("The 4-bit profile is supported only for FLUX.1 Schnell.")
+        if flux_4bit and device != "cuda":
+            raise RuntimeError(
+                "FLUX 4-bit requires an NVIDIA CUDA GPU. On Apple Silicon choose "
+                "FLUX.1 Schnell Standard and use MPS."
+            )
 
         key = (source, device, bool(offline_only))
         if self._pipeline is not None and self._pipeline_key == key:
             return self._pipeline
 
         self.release()
-        dtype = torch.float16 if device in {"cuda", "mps"} else torch.float32
+        dtype = (
+            torch.bfloat16
+            if flux_model and device in {"cuda", "mps"}
+            else torch.float16 if device in {"cuda", "mps"} else torch.float32
+        )
         self.logger(f"Loading model: {source}")
         if offline_only:
             self.logger("Offline-only mode enabled; network downloads are disabled.")
 
-        pipeline = pipeline_class.from_pretrained(
-            source,
-            torch_dtype=dtype,
-            local_files_only=bool(offline_only),
-        )
+        already_dispatched = False
+        if flux_4bit:
+            try:
+                from diffusers import (
+                    BitsAndBytesConfig as DiffusersBitsAndBytesConfig,
+                    FluxPipeline,
+                    FluxTransformer2DModel,
+                )
+                from transformers import (
+                    BitsAndBytesConfig as TransformersBitsAndBytesConfig,
+                    T5EncoderModel,
+                )
+                import bitsandbytes  # noqa: F401 - validates the optional CUDA runtime
+            except ImportError as exc:
+                raise RuntimeError(
+                    "FLUX 4-bit requires bitsandbytes. Run install_dependencies.py "
+                    "with the application's venv Python to install the Windows/Linux NVIDIA dependencies."
+                ) from exc
+
+            self.logger("FLUX low-VRAM profile: loading transformer and T5 encoder in NF4 4-bit.")
+            transformer_config = DiffusersBitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                bnb_4bit_use_double_quant=True,
+            )
+            text_config = TransformersBitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                bnb_4bit_use_double_quant=True,
+            )
+            transformer = FluxTransformer2DModel.from_pretrained(
+                source,
+                subfolder="transformer",
+                quantization_config=transformer_config,
+                torch_dtype=torch.bfloat16,
+                local_files_only=bool(offline_only),
+            )
+            text_encoder_2 = T5EncoderModel.from_pretrained(
+                source,
+                subfolder="text_encoder_2",
+                quantization_config=text_config,
+                torch_dtype=torch.bfloat16,
+                local_files_only=bool(offline_only),
+            )
+            pipeline = FluxPipeline.from_pretrained(
+                source,
+                transformer=transformer,
+                text_encoder_2=text_encoder_2,
+                torch_dtype=torch.bfloat16,
+                local_files_only=bool(offline_only),
+                device_map="balanced",
+            )
+            already_dispatched = True
+        else:
+            if flux_model:
+                from diffusers import FluxPipeline
+                pipeline_class = FluxPipeline
+            pipeline = pipeline_class.from_pretrained(
+                source,
+                torch_dtype=dtype,
+                local_files_only=bool(offline_only),
+            )
 
         if hasattr(pipeline, "enable_attention_slicing"):
             pipeline.enable_attention_slicing("max")
         if hasattr(pipeline, "enable_vae_slicing"):
             pipeline.enable_vae_slicing()
 
-        if device == "cuda":
+        if already_dispatched:
+            self.logger("FLUX components distributed between CUDA and system RAM.")
+        elif device == "cuda":
             total_vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            if total_vram < 12 and hasattr(pipeline, "enable_model_cpu_offload"):
+            if flux_model and total_vram < 32 and hasattr(pipeline, "enable_sequential_cpu_offload"):
+                self.logger("FLUX low-VRAM CUDA mode enabled (sequential CPU offload).")
+                pipeline.enable_sequential_cpu_offload()
+                vae = getattr(pipeline, "vae", None)
+                if vae is not None and hasattr(vae, "enable_tiling"):
+                    vae.enable_tiling()
+            elif total_vram < 12 and hasattr(pipeline, "enable_model_cpu_offload"):
                 self.logger("Low-VRAM CUDA mode enabled (model CPU offload).")
                 pipeline.enable_model_cpu_offload()
             else:
@@ -186,11 +301,25 @@ class OfflineImageGenerator:
         count = max(1, min(int(count), 20))
         guidance_scale = float(guidance_scale)
         resolved_device = self.resolve_device(device)
-        pipeline = self._load_pipeline(model_source, resolved_device, offline_only)
+        try:
+            pipeline = self._load_pipeline(model_source, resolved_device, offline_only)
+        except OSError as exc:
+            if is_flux_model(model_source):
+                raise RuntimeError(
+                    "FLUX.1 Schnell requires one-time access approval at "
+                    "https://huggingface.co/black-forest-labs/FLUX.1-schnell. "
+                    "Accept the conditions, then authenticate this computer with "
+                    "'hf auth login' and try again."
+                ) from exc
+            raise
         torch = self._torch
 
         is_turbo = "turbo" in model_source.casefold()
+        is_flux = is_flux_model(model_source)
         if is_turbo:
+            steps = min(steps, 4)
+            guidance_scale = 0.0
+        elif is_flux:
             steps = min(steps, 4)
             guidance_scale = 0.0
 
@@ -212,7 +341,9 @@ class OfflineImageGenerator:
                 "height": height,
                 "generator": generator,
             }
-            if negative_prompt and not is_turbo:
+            if is_flux:
+                call_args["max_sequence_length"] = 256
+            if negative_prompt and not is_turbo and not is_flux:
                 call_args["negative_prompt"] = negative_prompt.strip()
             result = pipeline(**call_args)
             image = result.images[0].convert("RGB")

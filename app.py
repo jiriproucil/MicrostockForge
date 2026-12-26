@@ -2,7 +2,12 @@ import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-# --- macOS Compatibility Hotfixes ---
+# --- Python 3.12+ and OS Compatibility Hotfixes ---
+try:
+    import setuptools  # Provides distutils compatibility for Python 3.12+
+except ImportError:
+    pass
+
 import collections
 import collections.abc
 for type_name in ['Container', 'Iterable', 'Mapping', 'MutableMapping', 'Callable', 'Set']:
@@ -15,9 +20,10 @@ try:
     sys.modules["torchvision.transforms.functional_tensor"] = functional
 except ImportError:
     pass
-# ------------------------------------
+# ------------------------------------------------
 import time 
 import base64 
+import math
 import requests 
 import io 
 import re 
@@ -39,8 +45,29 @@ from basicsr.archs.rrdbnet_arch import RRDBNet
 from basicsr.archs.srvgg_arch import SRVGGNetCompact 
 from gfpgan import GFPGANer 
 from queue import Empty, Queue 
-from microstock_utils import parse_metadata_response, safe_output_path
-from offline_image_generator import DEFAULT_MODEL, OfflineImageGenerator
+from microstock_utils import (
+    parse_metadata_response,
+    read_embedded_metadata,
+    safe_output_path,
+    write_embedded_metadata,
+)
+from offline_image_generator import (
+    DEFAULT_MODEL,
+    OfflineImageGenerator,
+    recommended_dimensions,
+    unique_output_path,
+)
+from ai_backends import (
+    DEFAULT_ONLINE_METADATA_MODEL,
+    OFFLINE_IMAGE_MODELS,
+    OFFLINE_METADATA_MODELS,
+    ONLINE_IMAGE_MODELS,
+    ONLINE_METADATA_MODELS,
+    ONLINE_UPSCALE_MODELS,
+    OfflineMetadataGenerator,
+    generate_online_image,
+    stability_upscale,
+)
  
 try:
     import rawpy
@@ -72,8 +99,9 @@ ACCENT_BLUE_HOVER = "#2563eb"
 SIDEBAR_BG = ("#f1f5f9", "#0f172a")
 CARD_BG = ("#ffffff", "#1e293b")
 CARD_BORDER = ("#e2e8f0", "#334155")
-APP_VERSION = "2" 
+APP_VERSION = "2.1" 
 APP_AUTHOR = "jiriproucil <j.proucil@gmail.com>"
+DEFAULT_ONLINE_METADATA_PROFILE = f"Google Gemini | {DEFAULT_ONLINE_METADATA_MODEL}"
 
 TRANSLATIONS = {
     "English": {
@@ -84,7 +112,7 @@ TRANSLATIONS = {
         "menu_metadata": " 📝 METADATA",
         "menu_complete": " 🚀 COMPLETE PROCESS",
         "menu_trends": " 📈 MARKET TRENDS",
-        "menu_generate": " 🎨 GENERATE IMAGES FROM TEXT PROMPTS",
+        "menu_generate": " 🎨 AI GENERATE IMAGE",
         "menu_settings": " ⚙️ SETTINGS",
         "menu_about": " ℹ️ ABOUT",
         
@@ -100,8 +128,18 @@ TRANSLATIONS = {
         "btn_browse": "Browse...",
         "placeholder_select_folder": "Select image folder...",
         
-        "card_upscale_settings_title": "Upscale Settings",
-        "card_upscale_settings_sub": "GPU engine, model and face restoration strength",
+        "card_upscale_settings_title": "Upscale Settings (Offline)",
+        "card_upscale_settings_sub": "Local GPU/CPU engine, Real-ESRGAN model, tile size and face restoration strength",
+        "card_direct_backend_title": "Online / Offline Processing",
+        "card_upscale_backend_sub": "Choose the processing mode here; no need to open Settings",
+        "card_metadata_backend_sub": "Choose processing mode, provider and metadata model here",
+        "lbl_processing_mode": "PROCESSING MODE",
+        "lbl_online_model": "ONLINE MODEL",
+        "card_complete_pipeline": "Complete Process Pipeline",
+        "complete_create": "1. CREATE IMAGES",
+        "complete_upscale": "2. UPSCALE",
+        "complete_metadata": "3. METADATA",
+        "complete_prompt": "Text prompt for optional image creation...",
         
         "lbl_compute_engine": "COMPUTE ENGINE",
         "lbl_upscale_model": "UPSCALE MODEL",
@@ -125,6 +163,11 @@ TRANSLATIONS = {
         "placeholder_multiplier": "e.g. 2 or 2.5",
         
         "card_model_config_title": "Model Configuration",
+        "card_backend_title": "Online / Offline AI Backends",
+        "lbl_metadata_mode": "METADATA MODE",
+        "lbl_offline_metadata_model": "OFFLINE METADATA MODEL",
+        "lbl_stability_key": "STABILITY AI API KEY",
+        "lbl_upscale_mode": "UPSCALE MODE",
         "lbl_model": "MODEL",
         "lbl_custom_model": "MANUAL MODEL ENTRY (ADVANCED):",
         "placeholder_custom_model": "Enter exact identifier (e.g. gemini-3.1-flash-lite-preview)",
@@ -142,7 +185,7 @@ TRANSLATIONS = {
         "trends_empty_hint": "No ideas yet — click GENERATE IDEAS. Suggestions are AI-generated, not verified live search data.",
 
         "generate_title": "Generate Images from Text Prompts",
-        "generate_model_card": "Offline Model & Hardware",
+        "generate_model_card": "Image Model & Backend",
         "generate_prompt_card": "Text Prompt",
         "generate_options_card": "Generation Settings",
         "generate_output_card": "Output & Preview",
@@ -159,8 +202,8 @@ TRANSLATIONS = {
         "offline_only": "Offline only (use an already downloaded/local model)",
         "btn_generate_images": "GENERATE IMAGES",
         "btn_generating_images": "GENERATING...",
-        "generation_ready": "Ready for local generation",
-        "generation_first_download": "The first model load needs internet; then enable Offline only.",
+        "generation_ready": "Ready for image generation",
+        "generation_first_download": "Offline models download once; online models use the selected provider API.",
         "generation_saved": "Saved: {}",
         "generation_error": "Image generation failed: {}",
         
@@ -168,7 +211,7 @@ TRANSLATIONS = {
         "status_metadata": "Metadata mode",
         "status_complete": "Complete mode",
         "status_trends": "AI market ideas",
-        "status_generate": "Offline image generation",
+        "status_generate": "Image generation",
         "status_settings": "Settings",
         "status_about": "About",
         
@@ -196,54 +239,81 @@ TRANSLATIONS = {
         "opt_tile_size": ["Small memory (Tile 128)", "Medium Memory (Tile 256)", "Large memory (Tile 512)"],
         
         "about_title": "Help & About",
-        "card_models_title": "AI Models for Image Upscaling (Upscale)",
-        "card_models_sub": "Description and recommended usage of integrated AI models",
+        "card_models_title": "Model Guide: Generation, Upscale & Metadata",
+        "card_models_sub": "Purpose, hardware, approximate memory and commercial-use guidance",
         
-        "card_settings_title": "Settings & Parameters Description",
-        "card_settings_sub": "How to correctly configure the application for best results",
+        "card_settings_title": "Hardware & Complete Process Guide",
+        "card_settings_sub": "Simple presets for NVIDIA, Apple Silicon and CPU-only computers",
         
         "card_app_title": "About Application",
         "card_app_sub": "Version and system information",
         
         "about_models_desc": (
-            "• RealESRGAN_x4plus (General):\n"
-            "  Suitable for standard and real-world photographs. Provides high sharpness and detail. However, it may "
-            "sometimes generate subtle patterns or artifacts on flat, uniform areas (e.g. sky).\n\n"
-            "• RealESRGAN_x2plus (Native 2x):\n"
-            "  Specifically trained for 2x upscaling. If you do not require 4x upscaling, this model is the ideal choice. "
-            "It is significantly faster, consumes far less GPU memory (VRAM), and the resulting image does not suffer "
-            "from artifacts caused by downsampling from 4x.\n\n"
-            "• RealESRNet_x4plus (Smooth / Artifact-free):\n"
-            "  An alternative model to x4plus. Unlike the GAN version, it does not generate artificial textures and "
-            "prevents typical 'painted' patterns. Good for portraits, smooth surfaces, or product shots.\n\n"
-            "• realesr-general-wdn-x4v3 (Denoise & Clean):\n"
-            "  General model supplemented with a noise reduction module (Wide Denoise). Removes JPEG compression "
-            "artifacts and grain. This is the best choice for cleaning up photos before submitting to stock agencies.\n\n"
-            "• realesr-general-x4v3 (Fast General):\n"
-            "  Very fast and lightweight general model. Offers a good balance of speed and quality for standard, "
-            "less demanding images.\n\n"
-            "• RealESRGAN_x4plus_anime_6B (Illustrations):\n"
-            "  Optimized exclusively for drawings, anime, vector graphics, logos, and flat illustrations."
+            "MEMORY VALUES ARE APPROXIMATE. Resolution, operating system, open applications and model revisions can change them.\n\n"
+            "IMAGE GENERATION — OFFLINE\n"
+            "• FLUX.1 Schnell 4-bit: recommended FLUX profile for an NVIDIA RTX 4060 8 GB. It quantizes the official model with bitsandbytes, "
+            "uses CUDA plus system-RAM offload and generates in 1–4 steps. Allow roughly 25–35 GB of model cache and expect slower loading on a 16 GB PC. "
+            "Windows or Linux with NVIDIA for this 4-bit profile. Apache 2.0 permits commercial use.\n"
+            "• FLUX.1 Schnell Standard: the original BF16 model for high-memory CUDA, MPS or CPU systems. FLUX components can require about "
+            "50 GB combined RAM/VRAM before memory optimizations, so it is not recommended on a 16 GB computer. Apache 2.0 permits commercial use.\n"
+            "• SDXL Base 1.0: highest general quality; best for detailed 1024 px images. CUDA/MPS/CPU; about 7–8 GB VRAM "
+            "with CPU offload on an 8 GB RTX 4060, 16 GB RAM minimum, roughly 7 GB download. Stability Community License: "
+            "commercial use is free for individuals and organizations below USD 1M annual revenue; larger organizations need an enterprise license.\n"
+            "• SDXL Turbo: fastest SDXL previews (1–4 steps), native 512 px; upscale afterwards. CUDA/MPS/CPU; about 5–7 GB "
+            "VRAM, 16 GB RAM, roughly 7 GB download. Same Stability Community License conditions as SDXL Base.\n"
+            "• Stable Diffusion 1.5: legacy low-memory model; about 3–4 GB VRAM, 8 GB RAM and 5 GB disk. CreativeML Open RAIL-M, "
+            "but its model card describes research-oriented use. Treat as a compatibility option and verify the license before commercial publication.\n"
+            "• Realistic Vision 5.1: photorealistic people and scenes; about 4–6 GB VRAM, 12–16 GB RAM and 6 GB disk. "
+            "CreativeML Open RAIL-M; commercial output is generally permitted subject to its restrictions and any included VAE/asset licenses.\n"
+            "• DreamShaper 7: versatile creative, illustration and semi-realistic style; about 4–6 GB VRAM, 12–16 GB RAM and "
+            "5 GB disk. CreativeML Open RAIL-M; commercial output is generally permitted subject to the license restrictions.\n\n"
+            "IMAGE GENERATION — ONLINE\n"
+            "• Stability Core/Ultra: Core balances price and speed; Ultra favors detail. • OpenAI GPT Image: fast/quality choices. "
+            "• Google Gemini Image: fast, Pro and Lite choices. They need internet, an API key and provider credits, but use almost no local VRAM. "
+            "Commercial rights and stock acceptance depend on the provider's current terms; check them before publishing.\n\n"
+            "UPSCALING — OFFLINE (Real-ESRGAN family; CUDA/MPS/CPU)\n"
+            "• RealESRGAN_x2plus: recommended 2× photo enlargement; usually about 2–4 GB VRAM.\n"
+            "• RealESRGAN_x4plus: detailed 4× general/photo enlargement; usually about 4–8 GB VRAM.\n"
+            "• RealESRNet_x4plus: smoother result with fewer invented textures; good for products, skin and flat areas.\n"
+            "• realesr-general-wdn-x4v3: denoises JPEG artifacts and grain while enlarging; recommended for noisy photos.\n"
+            "• realesr-general-x4v3: lightweight and fast general 4× model.\n"
+            "• RealESRGAN_x4plus_anime_6B: low-memory choice for drawings, anime and flat illustrations, not photographs.\n"
+            "All local upscale models are practical on an RTX 4060; choose Tile 128 after an Out of Memory error. GFPGAN adds face "
+            "restoration and extra memory use. The integrated Real-ESRGAN/GFPGAN code is BSD-3-Clause; downloaded weights may have their own notices.\n"
+            "• Stability Fast/Conservative/Creative Upscale (online): Fast is faithful, Conservative adds controlled detail, Creative can change the image most. "
+            "No local VRAM is required; Stability API key, credits and current service terms apply.\n\n"
+            "METADATA — OFFLINE (Qwen3-VL, Apache 2.0; commercial use allowed under that license)\n"
+            "• 2B Instruct: recommended and fastest; titles, descriptions and keywords. About 4–6 GB VRAM or 8–12 GB RAM.\n"
+            "• 2B Thinking: similar memory, slower and more deliberate; use for visually ambiguous images.\n"
+            "• 4B Instruct / Thinking: better visual detail; about 8 GB VRAM with offload or 16–24 GB RAM.\n"
+            "• 8B Instruct / Thinking: strongest local choice but usually needs 16+ GB VRAM or 24–32 GB system/unified RAM. "
+            "Not recommended on an 8 GB RTX 4060 or a 16 GB Mac. CPU is supported for all sizes but can be very slow.\n"
+            "• Google Gemini 3.5 Flash-Lite / 3.5 Flash / 3.6 Flash and OpenAI GPT-4o mini / GPT-4o metadata (online): "
+            "fastest on weak computers and no local model download; the image preview is sent to the chosen provider. "
+            "API key, credits, privacy policy and current provider terms apply."
         ),
         "about_settings_desc": (
-            "• Compute Engine (Hardware unit):\n"
-            "  - CUDA (Nvidia GPU): Fastest choice for computers with dedicated Nvidia graphics cards.\n"
-            "  - CPU: Calculations run on the processor. This option is very slow.\n"
-            "  - MPS (Apple): Hardware acceleration for Apple Mac computers (M1/M2/M3).\n"
-            "  - NPU / AMD (DirectML): Support for AMD graphics cards and dedicated NPU units (requires torch-directml).\n"
-            "  - Auto: Automatically selects the fastest available computing unit on your system.\n\n"
-            "• Face Fix Strength (Face restoration intensity):\n"
-            "  Uses GFPGAN v1.4 model to detect and restore blurry or low-quality faces in the image. "
-            "The value determines the blend ratio of the restored face with the original image. The default value of 0.97 "
-            "ensures natural-looking retouching while preserving the original identity of the face.\n\n"
-            "• Tile Size (VRAM partitioning):\n"
-            "  Splits the processed image into smaller pieces (tiles), which saves graphics card memory (VRAM). "
-            "If the program crashes with an Out of Memory error during upscaling, lower the tile size to "
-            "Small memory (Tile 128).\n\n"
-            "• AI Tagging & Metadata:\n"
-            "  The program analyzes the resulting images using advanced visual AI models (Google Gemini or OpenAI). "
-            "It then automatically generates and writes keywords, titles, and descriptions directly into the file "
-            "(supporting EXIF, IPTC, and XMP standard fields)."
+            "WHAT ONLINE/OFFLINE MEANS\n"
+            "• Offline: after the first model download, processing stays on this computer. It costs no API credits but needs RAM/VRAM and disk space.\n"
+            "• Online: easier on the computer and usually faster, but requires internet, an API key and paid provider credits; the relevant prompt/image is uploaded.\n"
+            "• Auto hardware picks CUDA on NVIDIA, MPS on Apple Silicon, otherwise CPU. MPS does not work on Intel Macs. DirectML/AMD is experimental and not installed automatically.\n\n"
+            "RECOMMENDED COMPLETE-PROCESS PRESETS\n"
+            "• RTX 4060 8 GB: Offline FLUX.1 Schnell 4-bit for best prompt following, or Realistic Vision/SDXL Turbo for lower memory and faster loading "
+            "→ offline RealESRGAN_x2plus (Tile 256; use 128 if needed) → offline Qwen3-VL 2B Instruct. Close other applications before loading FLUX.\n"
+            "• Apple Silicon Mac with 16 GB unified memory: Offline SDXL Turbo or DreamShaper → RealESRGAN_x2plus → Qwen3-VL 2B Instruct. "
+            "Use MPS/Auto; avoid Qwen 8B. A 24/32 GB Mac has more room for SDXL Base and Qwen 4B.\n"
+            "• CPU-only or older computer: choose online generation, online upscale and online metadata. Offline upscale alone remains possible but slow.\n"
+            "• Maximum privacy: choose Offline for all three stages, disable Online, and after every required model has downloaded enable Offline only in Generation.\n\n"
+            "HOW COMPLETE WORKS\n"
+            "Each Create, Upscale and Metadata stage has its own enable checkbox, Online/Offline switch and model. Stages may be mixed freely. "
+            "An API key is needed only for an enabled online stage. If Create is disabled, Complete processes the existing images in the selected folder.\n\n"
+            "QUALITY CONTROLS\n"
+            "• Tile Size trades speed for VRAM: 512 is faster, 128 uses less memory. • GFPGAN Strength blends the restored face with the original; inspect faces at 100%. "
+            "• AI models can invent details and metadata. Inspect the final image, remove irrelevant keywords, and verify trademarks, people, anatomy and property releases. "
+            "Mark generated images as generative AI where the stock agency requires it.\n\n"
+            "FIRST START\n"
+            "Start.bat (Windows), Start.command (macOS) or Start.sh (Linux) creates a private venv and installs program libraries automatically. You still need Python 3.10–3.12, "
+            "internet, free disk space and a current NVIDIA driver for CUDA. Linux also needs Tk, venv and a graphical desktop. Model weights are not bundled: each selected offline model downloads once on first use."
         ),
         "card_formats_title": "Supported Formats & Storage",
         "card_formats_sub": "Information about supported input files and output storage structure",
@@ -260,8 +330,8 @@ TRANSLATIONS = {
             "the selected source folder, keeping raw negatives and metadata outputs cleanly organized.\n"
             "  - Preservation (RAW, HEIF, TIFF): Original master files in these formats are always preserved and "
             "never deleted from the source folder.\n"
-            "  - Replacement (JPG, PNG, WebP, BMP): The original files of these formats are deleted "
-            "from the source folder after being successfully processed and written to the 'JPG' subfolder."
+            "  - Preservation (JPG, PNG, WebP, BMP): These source files are also kept. A safely named result is "
+            "written to the 'JPG' subfolder and an existing output is never overwritten."
         ),
         
         "about_app_name": "Name",
@@ -279,7 +349,7 @@ TRANSLATIONS = {
         "menu_metadata": " 📝 METADATA",
         "menu_complete": " 🚀 KOMPLETNÍ PROCES",
         "menu_trends": " 📈 TRENDY NA TRHU",
-        "menu_generate": " 🎨 GENEROVAT OBRÁZKY Z TEXTOVÝCH PROMPTŮ",
+        "menu_generate": " 🎨 AI GENERATE IMAGE",
         "menu_settings": " ⚙️ NASTAVENÍ",
         "menu_about": " ℹ️ O PROGRAMU",
         
@@ -295,8 +365,18 @@ TRANSLATIONS = {
         "btn_browse": "Procházet...",
         "placeholder_select_folder": "Vyberte složku s obrázky...",
         
-        "card_upscale_settings_title": "Nastavení zvětšení",
-        "card_upscale_settings_sub": "Hardwarový engine, model a síla retuše obličejů",
+        "card_upscale_settings_title": "Nastavení zvětšení (offline)",
+        "card_upscale_settings_sub": "Lokální GPU/CPU, model Real-ESRGAN, velikost dlaždice a síla retuše obličejů",
+        "card_direct_backend_title": "Online / offline zpracování",
+        "card_upscale_backend_sub": "Zvolte způsob zpracování přímo zde; není nutné otevírat Nastavení",
+        "card_metadata_backend_sub": "Zvolte zde způsob zpracování, poskytovatele a model metadat",
+        "lbl_processing_mode": "ZPŮSOB ZPRACOVÁNÍ",
+        "lbl_online_model": "ONLINE MODEL",
+        "card_complete_pipeline": "Kroky kompletního procesu",
+        "complete_create": "1. TVORBA OBRÁZKŮ",
+        "complete_upscale": "2. ZVĚTŠENÍ",
+        "complete_metadata": "3. METADATA",
+        "complete_prompt": "Textový prompt pro volitelnou tvorbu obrázků...",
         
         "lbl_compute_engine": "VÝPOČETNÍ JEDNOTKA",
         "lbl_upscale_model": "MODEL ZVĚTŠENÍ",
@@ -320,6 +400,11 @@ TRANSLATIONS = {
         "placeholder_multiplier": "např. 2 nebo 2.5",
         
         "card_model_config_title": "Konfigurace modelu",
+        "card_backend_title": "Online / offline AI moduly",
+        "lbl_metadata_mode": "REŽIM METADAT",
+        "lbl_offline_metadata_model": "OFFLINE MODEL METADAT",
+        "lbl_stability_key": "API KLÍČ STABILITY AI",
+        "lbl_upscale_mode": "REŽIM ZVĚTŠENÍ",
         "lbl_model": "MODEL",
         "lbl_custom_model": "RUČNÍ ZADÁNÍ MODELU (POKROČILÉ):",
         "placeholder_custom_model": "Zadejte přesný identifikátor (např. gemini-3.1-flash-lite-preview)",
@@ -337,7 +422,7 @@ TRANSLATIONS = {
         "trends_empty_hint": "Zatím žádné nápady — klikněte na VYGENEROVAT NÁPADY. Jde o návrhy AI, ne ověřená živá data vyhledávání.",
 
         "generate_title": "Generovat obrázky z textových promptů",
-        "generate_model_card": "Offline model a hardware",
+        "generate_model_card": "Model obrázků a způsob zpracování",
         "generate_prompt_card": "Textový prompt",
         "generate_options_card": "Nastavení generování",
         "generate_output_card": "Výstup a náhled",
@@ -354,8 +439,8 @@ TRANSLATIONS = {
         "offline_only": "Pouze offline (použít již stažený nebo místní model)",
         "btn_generate_images": "GENEROVAT OBRÁZKY",
         "btn_generating_images": "GENERUJI...",
-        "generation_ready": "Připraveno k místnímu generování",
-        "generation_first_download": "První načtení modelu vyžaduje internet; potom zapněte Pouze offline.",
+        "generation_ready": "Připraveno ke generování obrázků",
+        "generation_first_download": "Offline model se stáhne jednou; online model používá API vybraného poskytovatele.",
         "generation_saved": "Uloženo: {}",
         "generation_error": "Generování obrázku selhalo: {}",
         
@@ -363,7 +448,7 @@ TRANSLATIONS = {
         "status_metadata": "Režim metadat",
         "status_complete": "Kompletní režim",
         "status_trends": "Nápady AI pro fotobanky",
-        "status_generate": "Offline generování obrázků",
+        "status_generate": "Generování obrázků",
         "status_settings": "Nastavení",
         "status_about": "O programu",
         
@@ -391,53 +476,81 @@ TRANSLATIONS = {
         "opt_tile_size": ["Malá paměť (Dlaždice 128)", "Střední paměť (Dlaždice 256)", "Velká paměť (Dlaždice 512)"],
         
         "about_title": "Nápověda a informace",
-        "card_models_title": "AI modely pro zvětšení obrázků (Upscale)",
-        "card_models_sub": "Popis a doporučené použití integrovaných AI modelů",
+        "card_models_title": "Průvodce modely: generování, zvětšení a metadata",
+        "card_models_sub": "Použití, hardware, přibližná paměť a podmínky komerčního využití",
         
-        "card_settings_title": "Popis nastavení a parametrů",
-        "card_settings_sub": "Jak správně nakonfigurovat aplikaci pro nejlepší výsledky",
+        "card_settings_title": "Průvodce hardwarem a Kompletním procesem",
+        "card_settings_sub": "Jednoduchá doporučení pro NVIDIA, Apple Silicon a počítače pouze s CPU",
         
         "card_app_title": "O aplikaci",
         "card_app_sub": "Informace o verzi a systému",
         
         "about_models_desc": (
-            "• RealESRGAN_x4plus (Obecný):\n"
-            "  Vhodný pro běžné a reálné fotografie. Poskytuje vysokou ostrost a detaily. Na plochých a jednolitých "
-            "oblastech (např. obloha) však může někdy vytvářet jemné vzory nebo artefakty.\n\n"
-            "• RealESRGAN_x2plus (Nativní 2x):\n"
-            "  Speciálně trénovaný pro dvojnásobné zvětšení. Pokud nepotřebujete 4x zvětšení, je tento model ideální volbou. "
-            "Je výrazně rychlejší, spotřebovává mnohem méně paměti grafické karty (VRAM) a výsledný obrázek netrpí "
-            "artefakty způsobenými následným zmenšováním z 4x.\n\n"
-            "• RealESRNet_x4plus (Hladký / Bez artefaktů):\n"
-            "  Alternativní model k x4plus. Na rozdíl od GAN verze negeneruje umělé textury a předchází typickým "
-            "\"kresleným\" vzorům. Vhodný pro portréty, hladké povrchy nebo produktové fotografie.\n\n"
-            "• realesr-general-wdn-x4v3 (Redukce šumu a vyčištění):\n"
-            "  Obecný model doplněný o modul pro redukci šumu (Wide Denoise). Odstraňuje artefakty JPEG komprese a zrno. "
-            "Nejlepší volba pro vyčištění fotek před odesláním do fotobank.\n\n"
-            "• realesr-general-x4v3 (Rychlý obecný):\n"
-            "  Velmi rychlý a lehký obecný model. Nabízí dobrý poměr rychlosti a kvality pro standardní, méně náročné snímky.\n\n"
-            "• RealESRGAN_x4plus_anime_6B (Ilustrace):\n"
-            "  Optimalizován výhradně pro kresby, anime, vektorovou grafiku, loga a ploché ilustrace."
+            "ÚDAJE O PAMĚTI JSOU ORIENTAČNÍ. Mění se podle rozlišení, systému, otevřených programů a revize modelu.\n\n"
+            "GENEROVÁNÍ OBRÁZKŮ — OFFLINE\n"
+            "• FLUX.1 Schnell 4-bit: doporučený profil FLUX pro NVIDIA RTX 4060 8 GB. Oficiální model kvantuje přes bitsandbytes, "
+            "používá CUDA s odkládáním do systémové RAM a generuje v 1–4 krocích. Počítejte asi s 25–35 GB mezipaměti modelu a pomalejším načítáním na PC se 16 GB RAM. "
+            "Tento 4bitový profil je určen pro Windows nebo Linux s NVIDIA. Licence Apache 2.0 dovoluje komerční použití.\n"
+            "• FLUX.1 Schnell Standard: původní model BF16 pro systémy CUDA, MPS nebo CPU s velkou pamětí. Komponenty FLUX mohou před optimalizací "
+            "vyžadovat přibližně 50 GB kombinované RAM/VRAM, proto není doporučen pro počítač se 16 GB. Licence Apache 2.0 dovoluje komerční použití.\n"
+            "• SDXL Base 1.0: nejvyšší univerzální kvalita, vhodný pro detailní obrázky 1024 px. CUDA/MPS/CPU; přibližně 7–8 GB VRAM "
+            "s odkládáním do RAM na RTX 4060 8 GB, nejméně 16 GB RAM, stažení asi 7 GB. Licence Stability Community: "
+            "komerčně zdarma pro jednotlivce a organizace s ročním příjmem pod 1 milion USD; větší firmy potřebují podnikovou licenci.\n"
+            "• SDXL Turbo: nejrychlejší náhledy SDXL (1–4 kroky), nativně 512 px; potom obrázek zvětšete. CUDA/MPS/CPU; asi 5–7 GB VRAM, "
+            "16 GB RAM a 7 GB ke stažení. Stejné podmínky Stability Community License jako u SDXL Base.\n"
+            "• Stable Diffusion 1.5: starší model pro slabší grafiky; asi 3–4 GB VRAM, 8 GB RAM a 5 GB na disku. CreativeML Open RAIL-M, "
+            "ale karta modelu uvádí zaměření na výzkum. Berte jej jako kompatibilní zálohu a před komerčním zveřejněním ověřte licenci.\n"
+            "• Realistic Vision 5.1: fotorealističtí lidé a scény; asi 4–6 GB VRAM, 12–16 GB RAM a 6 GB na disku. "
+            "CreativeML Open RAIL-M; komerční výstup je obecně povolen při dodržení omezení licence a licencí přiloženého VAE či dalších prvků.\n"
+            "• DreamShaper 7: univerzální kreativní, ilustrační a polorealistický styl; asi 4–6 GB VRAM, 12–16 GB RAM a 5 GB na disku. "
+            "CreativeML Open RAIL-M; komerční výstup je obecně povolen při dodržení omezení licence.\n\n"
+            "GENEROVÁNÍ OBRÁZKŮ — ONLINE\n"
+            "• Stability Core/Ultra: Core vyvažuje cenu a rychlost, Ultra upřednostňuje detail. • OpenAI GPT Image: rychlé i kvalitní varianty. "
+            "• Google Gemini Image: rychlé, Pro a Lite varianty. Potřebují internet, API klíč a kredit, ale téměř žádnou místní VRAM. "
+            "Komerční práva a přijetí fotobankou se řídí aktuálními podmínkami poskytovatele; před publikací je ověřte.\n\n"
+            "ZVĚTŠENÍ — OFFLINE (rodina Real-ESRGAN; CUDA/MPS/CPU)\n"
+            "• RealESRGAN_x2plus: doporučené 2× zvětšení fotografie; obvykle asi 2–4 GB VRAM.\n"
+            "• RealESRGAN_x4plus: detailní univerzální/fotografické 4× zvětšení; obvykle asi 4–8 GB VRAM.\n"
+            "• RealESRNet_x4plus: hladší výsledek s méně domyšlenými texturami; vhodný pro produkty, pleť a rovné plochy.\n"
+            "• realesr-general-wdn-x4v3: při zvětšení odstraňuje JPEG artefakty a zrno; doporučeno pro zašuměné fotografie.\n"
+            "• realesr-general-x4v3: lehký a rychlý univerzální 4× model.\n"
+            "• RealESRGAN_x4plus_anime_6B: úsporný model pro kresby, anime a ploché ilustrace, nikoli pro fotografie.\n"
+            "Všechny místní modely zvětšení jsou použitelné na RTX 4060; po chybě Nedostatek paměti zvolte Dlaždice 128. GFPGAN obnovuje obličeje "
+            "a spotřebu paměti zvyšuje. Integrovaný kód Real-ESRGAN/GFPGAN má licenci BSD-3-Clause; stažené váhy mohou mít vlastní upozornění.\n"
+            "• Stability Fast/Conservative/Creative Upscale (online): Fast je věrný, Conservative řízeně doplňuje detail, Creative může obrázek změnit nejvíce. "
+            "Místní VRAM není potřeba; platí API klíč, kredit a aktuální podmínky Stability.\n\n"
+            "METADATA — OFFLINE (Qwen3-VL, Apache 2.0; komerční použití je touto licencí dovoleno)\n"
+            "• 2B Instruct: doporučený a nejrychlejší; tvoří název, popis a klíčová slova. Asi 4–6 GB VRAM nebo 8–12 GB RAM.\n"
+            "• 2B Thinking: podobná paměť, pomalejší a důkladnější; vhodný pro významově nejasné obrázky.\n"
+            "• 4B Instruct / Thinking: lepší vizuální detail; asi 8 GB VRAM s odkládáním nebo 16–24 GB RAM.\n"
+            "• 8B Instruct / Thinking: nejsilnější místní volba, ale obvykle potřebuje 16+ GB VRAM nebo 24–32 GB systémové/sdílené RAM. "
+            "Nedoporučeno pro RTX 4060 8 GB ani Mac s 16 GB. Všechny velikosti mohou běžet na CPU, ale velmi pomalu.\n"
+            "• Google Gemini 3.5 Flash-Lite / 3.5 Flash / 3.6 Flash a OpenAI GPT-4o mini / GPT-4o metadata (online): "
+            "nejrychlejší na slabém počítači a bez stahování modelu; náhled obrázku se odešle poskytovateli. "
+            "Platí API klíč, kredit, zásady soukromí a aktuální podmínky poskytovatele."
         ),
         "about_settings_desc": (
-            "• Výpočetní jednotka (Hardware unit):\n"
-            "  - CUDA (Nvidia GPU): Nejrychlejší volba pro počítače s dedikovanou grafickou kartou Nvidia.\n"
-            "  - CPU: Výpočty probíhají na procesoru. Tato možnost je velmi pomalá.\n"
-            "  - MPS (Apple): Hardwarová akcelerace pro počítače Apple Mac (M1/M2/M3).\n"
-            "  - NPU / AMD (DirectML): Podpora pro grafické karty AMD a dedikované NPU jednotky (vyžaduje torch-directml).\n"
-            "  - Automaticky: Automaticky vybere nejrychlejší dostupnou jednotku ve vašem systému.\n\n"
-            "• Síla retuše obličejů (Face Fix Strength):\n"
-            "  Využívá model GFPGAN v1.4 k detekci a obnově rozmazaných nebo nekvalitních obličejů na snímku. "
-            "Hodnota určuje poměr mísení obnoveného obličeje s původním obrázkem. Výchozí hodnota 0.97 zajišťuje "
-            "přirozeně vypadající retuš při zachování původní identity obličeje.\n\n"
-            "• Velikost dlaždice (Tile Size):\n"
-            "  Rozděluje zpracovávaný obrázek na menší části (dlaždice), což šetří paměť grafické karty (VRAM). "
-            "Pokud program během zvětšování spadne s chybou nedostatku paměti (Out of Memory), snižte velikost dlaždice na "
-            "Malá paměť (Dlaždice 128).\n\n"
-            "• AI popisování a metadata:\n"
-            "  Program analyzuje výsledné snímky pomocí pokročilých vizuálních AI modelů (Google Gemini nebo OpenAI). "
-            "Následně automaticky vygeneruje a zapíše klíčová slova, název a popis přímo do souboru "
-            "(podporuje standardní pole EXIF, IPTC a XMP)."
+            "CO ZNAMENÁ ONLINE/OFFLINE\n"
+            "• Offline: po prvním stažení modelu zůstává zpracování v počítači. Neplatíte API kredity, ale potřebujete RAM/VRAM a místo na disku.\n"
+            "• Online: počítač zatěžuje méně a bývá rychlejší, ale vyžaduje internet, API klíč a placený kredit; příslušný prompt/obrázek se odešle poskytovateli.\n"
+            "• Automatický hardware vybere CUDA na NVIDIA, MPS na Apple Silicon, jinak CPU. MPS nefunguje na Intel Macu. DirectML/AMD je experimentální a neinstaluje se automaticky.\n\n"
+            "DOPORUČENÁ NASTAVENÍ KOMPLETNÍHO PROCESU\n"
+            "• RTX 4060 8 GB: offline FLUX.1 Schnell 4-bit pro nejlepší dodržení promptu, nebo Realistic Vision/SDXL Turbo pro nižší spotřebu a rychlejší načítání "
+            "→ offline RealESRGAN_x2plus (Dlaždice 256, při potížích 128) → offline Qwen3-VL 2B Instruct. Před načtením FLUX zavřete ostatní programy.\n"
+            "• Mac s Apple Silicon a 16 GB sdílené paměti: offline SDXL Turbo nebo DreamShaper → RealESRGAN_x2plus → Qwen3-VL 2B Instruct. "
+            "Použijte MPS/Automaticky; Qwen 8B nevolte. Mac s 24/32 GB má více prostoru pro SDXL Base a Qwen 4B.\n"
+            "• Počítač jen s CPU nebo starší počítač: zvolte online generování, online zvětšení a online metadata. Samotné offline zvětšení je možné, ale pomalé.\n"
+            "• Nejvyšší soukromí: u všech tří kroků zvolte Offline a po prvním stažení všech potřebných modelů zapněte u Generování volbu Pouze offline.\n\n"
+            "JAK FUNGUJE KOMPLETNÍ PROCES\n"
+            "Každý krok Tvorba, Zvětšení a Metadata má vlastní zaškrtávátko, volbu Online/Offline a model. Kroky lze libovolně kombinovat. "
+            "API klíč je potřeba jen pro zapnutý online krok. Když Tvorbu vypnete, Kompletní proces zpracuje již existující obrázky ve vybrané složce.\n\n"
+            "OVLÁDÁNÍ KVALITY\n"
+            "• Velikost dlaždice vyměňuje rychlost za VRAM: 512 je rychlejší, 128 spotřebuje méně paměti. • Síla GFPGAN míchá opravený obličej s původním; obličeje kontrolujte při 100 %. "
+            "• AI může domyslet detaily i chybná metadata. Zkontrolujte finální obrázek, odstraňte nesouvisející klíčová slova a ověřte ochranné známky, osoby, anatomii a souhlasy vlastníků. "
+            "Pokud to fotobanka vyžaduje, označte obrázek jako vytvořený generativní AI.\n\n"
+            "PRVNÍ SPUŠTĚNÍ\n"
+            "Start.bat (Windows), Start.command (macOS) nebo Start.sh (Linux) vytvoří vlastní prostředí venv a automaticky nainstaluje knihovny programu. Stále potřebujete Python 3.10–3.12, "
+            "internet, volné místo a pro CUDA aktuální ovladač NVIDIA. Linux navíc potřebuje Tk, venv a grafické prostředí. Váhy modelů nejsou přibalené: každý vybraný offline model se při prvním použití jednou stáhne."
         ),
         "card_formats_title": "Podporované formáty a ukládání",
         "card_formats_sub": "Informace o podporovaných vstupních souborech a způsobu jejich ukládání",
@@ -454,8 +567,8 @@ TRANSLATIONS = {
             "vybrané zdrojové složky, což udržuje originální soubory a výstupy přehledně oddělené.\n"
             "  - Zachování (RAW, HEIF, TIFF): Původní soubory těchto profesionálních formátů jsou vždy zachovány "
             "a nikdy se ze zdrojové složky nemažou.\n"
-            "  - Nahrazení (JPG, PNG, WebP, BMP): Původní soubory těchto běžných formátů jsou po úspěšném zpracování "
-            "a zápisu do podsložky 'JPG' ze zdrojové složky odstraněny (nahrazeny novým JPG v podsložce)."
+            "  - Zachování (JPG, PNG, WebP, BMP): Také tyto zdrojové soubory zůstávají zachované. Bezpečně pojmenovaný "
+            "výsledek se uloží do podsložky 'JPG' a existující výstup se nikdy nepřepíše."
         ),
         
         "about_app_name": "Název",
@@ -584,9 +697,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
         self.api_key = ctk.StringVar(value="")
         self.api_key.trace_add("write", self.save_config) 
+        self.google_api_key = ctk.StringVar(value="")
+        self.openai_api_key = ctk.StringVar(value="")
+        self.stability_api_key = ctk.StringVar(value="")
  
         self.ai_provider = ctk.StringVar(value="Google Gemini") 
-        self.model_name = ctk.StringVar(value="gemini-3.1-flash-lite-preview") 
+        self.model_name = ctk.StringVar(value=DEFAULT_ONLINE_METADATA_MODEL) 
  
         self.custom_model_name = ctk.StringVar(value="") 
         self.custom_model_name.trace_add("write", self.save_config) 
@@ -609,6 +725,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.limit_file_size = ctk.BooleanVar(value=True)
         self.limit_file_size.trace_add("write", self.save_config) 
 
+        self.metadata_mode = ctk.StringVar(value="Online")
+        self.offline_metadata_model = ctk.StringVar(value=next(iter(OFFLINE_METADATA_MODELS)))
+        self.upscale_mode = ctk.StringVar(value="Offline")
+        self.online_upscale_model = ctk.StringVar(value=next(iter(ONLINE_UPSCALE_MODELS)))
+
         self.image_model_source = ctk.StringVar(value=DEFAULT_MODEL)
         self.image_device = ctk.StringVar(value="Auto")
         self.image_output_folder = ctk.StringVar(value=str(APP_DIR / "generated"))
@@ -618,7 +739,28 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.image_guidance = ctk.StringVar(value="7.0")
         self.image_seed = ctk.StringVar(value="-1")
         self.image_count = ctk.StringVar(value="1")
+        self.image_mode = ctk.StringVar(value="Offline")
+        self.image_online_provider = ctk.StringVar(value="Stability AI")
+
+        self.complete_create_enabled = ctk.BooleanVar(value=False)
+        self.complete_create_mode = ctk.StringVar(value="Offline")
+        self.complete_create_model = ctk.StringVar(value=next(iter(OFFLINE_IMAGE_MODELS)))
+        self.complete_create_prompt = ctk.StringVar(value="")
+        self.complete_upscale_enabled = ctk.BooleanVar(value=True)
+        self.complete_upscale_mode = ctk.StringVar(value="Offline")
+        self.complete_upscale_model = ctk.StringVar(value="RealESRGAN_x4plus")
+        self.complete_upscale_model.trace_add("write", self._sync_complete_upscale_model)
+        self.complete_metadata_enabled = ctk.BooleanVar(value=True)
+        self.complete_metadata_mode = ctk.StringVar(value="Online")
+        self.complete_metadata_model = ctk.StringVar(value=DEFAULT_ONLINE_METADATA_PROFILE)
         for variable in (
+            self.google_api_key,
+            self.openai_api_key,
+            self.stability_api_key,
+            self.metadata_mode,
+            self.offline_metadata_model,
+            self.upscale_mode,
+            self.online_upscale_model,
             self.image_model_source,
             self.image_device,
             self.image_output_folder,
@@ -628,6 +770,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.image_guidance,
             self.image_seed,
             self.image_count,
+            self.image_mode,
+            self.image_online_provider,
+            self.complete_create_enabled,
+            self.complete_create_mode,
+            self.complete_create_model,
+            self.complete_create_prompt,
+            self.complete_upscale_enabled,
+            self.complete_upscale_mode,
+            self.complete_upscale_model,
+            self.complete_metadata_enabled,
+            self.complete_metadata_mode,
+            self.complete_metadata_model,
         ):
             variable.trace_add("write", self.save_config)
  
@@ -635,6 +789,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.running_trends = False 
         self.generating_images = False
         self.image_generator = None
+        self.offline_metadata_generator = None
         self.generated_preview_image = None
         self.current_mode = "3" 
         self.current_base_progress = 0.0 
@@ -753,13 +908,13 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
         self.btn_generate_images = ctk.CTkButton(
             self.sidebar_frame,
-            text=" 🎨 GENERATE IMAGES FROM TEXT PROMPTS",
+            text=" 🎨 AI GENERATE IMAGE",
             fg_color="transparent",
             text_color=("gray20", "gray80"),
             hover_color=("gray80", "gray20"),
             anchor="w",
             height=40,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             command=lambda: self.select_page("generate_images"),
         )
         self.btn_generate_images.grid(row=7, column=0, padx=12, pady=4, sticky="ew")
@@ -818,6 +973,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.bind("<Configure>", self._on_window_configure) 
  
         self.update_ui_language()
+        self.on_provider_change(self.ai_provider.get())
+        self.update_metadata_backend_ui()
+        self.update_upscale_backend_ui()
+        self.update_complete_model_lists()
+        self.update_image_generation_models()
         self.language.trace_add("write", self.on_language_change)
  
     def create_work_view(self): 
@@ -866,11 +1026,102 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.f_card.content, text="Browse...", width=100, height=35, command=self.browse_folder 
         ) 
         self.f_btn.pack(side="right") 
- 
+
+        # Backend controls are intentionally available in the task pages too.
+        # The Settings page remains the place for API keys and global defaults.
+        self.upscale_backend_work_card = CardFrame(
+            self.work_scroll,
+            title="Online / Offline Processing",
+            subtitle="Choose the processing mode here; no need to open Settings",
+        )
+        upscale_backend = self.upscale_backend_work_card.content
+        upscale_backend.grid_columnconfigure(1, weight=1)
+        self.work_upscale_mode_label = ctk.CTkLabel(
+            upscale_backend, text="PROCESSING MODE", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.work_upscale_mode_label.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.work_upscale_mode_menu = ctk.CTkOptionMenu(
+            upscale_backend,
+            values=["Offline", "Online"],
+            variable=self.upscale_mode,
+            command=lambda _value: self.update_upscale_backend_ui(),
+            width=140,
+        )
+        self.work_upscale_mode_menu.grid(row=0, column=1, sticky="ew", pady=5)
+        self.work_online_upscale_label = ctk.CTkLabel(
+            upscale_backend, text="ONLINE MODEL", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.work_online_upscale_label.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.work_online_upscale_model_menu = ctk.CTkOptionMenu(
+            upscale_backend, values=list(ONLINE_UPSCALE_MODELS), variable=self.online_upscale_model
+        )
+        self.work_online_upscale_model_menu.grid(row=1, column=1, sticky="ew", pady=5)
+
+        self.metadata_backend_work_card = CardFrame(
+            self.work_scroll,
+            title="Online / Offline Processing",
+            subtitle="Choose processing mode, provider and metadata model here",
+        )
+        metadata_backend = self.metadata_backend_work_card.content
+        metadata_backend.grid_columnconfigure(1, weight=1)
+        self.work_metadata_mode_label = ctk.CTkLabel(
+            metadata_backend, text="PROCESSING MODE", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.work_metadata_mode_label.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.work_metadata_mode_menu = ctk.CTkOptionMenu(
+            metadata_backend,
+            values=["Online", "Offline"],
+            variable=self.metadata_mode,
+            command=lambda _value: self.update_metadata_backend_ui(),
+        )
+        self.work_metadata_mode_menu.grid(row=0, column=1, sticky="ew", pady=5)
+        self.work_offline_metadata_label = ctk.CTkLabel(
+            metadata_backend, text="OFFLINE METADATA MODEL", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.work_offline_metadata_label.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.work_offline_metadata_model_menu = ctk.CTkOptionMenu(
+            metadata_backend, values=list(OFFLINE_METADATA_MODELS), variable=self.offline_metadata_model
+        )
+        self.work_offline_metadata_model_menu.grid(row=1, column=1, sticky="ew", pady=5)
+        self.work_metadata_provider_label = ctk.CTkLabel(
+            metadata_backend, text="PLATFORM", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.work_metadata_provider_label.grid(row=2, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.work_metadata_provider_menu = ctk.CTkOptionMenu(
+            metadata_backend,
+            values=["Google Gemini", "OpenAI"],
+            variable=self.ai_provider,
+            command=self.on_provider_change,
+        )
+        self.work_metadata_provider_menu.grid(row=2, column=1, sticky="ew", pady=5)
+        self.work_metadata_model_label = ctk.CTkLabel(
+            metadata_backend, text="MODEL", font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.work_metadata_model_label.grid(row=3, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.work_metadata_model_menu = ctk.CTkOptionMenu(
+            metadata_backend, values=[], variable=self.model_name, command=self.on_model_change
+        )
+        self.work_metadata_model_menu.grid(row=3, column=1, sticky="ew", pady=5)
+        self.work_custom_model_frame = ctk.CTkFrame(metadata_backend, fg_color="transparent")
+        self.work_custom_model_frame.grid_columnconfigure(0, weight=1)
+        self.work_custom_model_label = ctk.CTkLabel(
+            self.work_custom_model_frame,
+            text="MANUAL MODEL ENTRY (ADVANCED):",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#e67e22",
+        )
+        self.work_custom_model_label.grid(row=0, column=0, sticky="w", pady=(5, 4))
+        self.work_custom_model_entry = ctk.CTkEntry(
+            self.work_custom_model_frame,
+            textvariable=self.custom_model_name,
+            placeholder_text="Enter exact identifier (e.g. gemini-3.1-flash-lite-preview)",
+        )
+        self.work_custom_model_entry.grid(row=1, column=0, sticky="ew")
+
         self.upscale_settings_frame = CardFrame(
             self.work_scroll,
-            title="Upscale Settings",
-            subtitle="GPU engine, model and face restoration strength",
+            title="Upscale Settings (Offline)",
+            subtitle="Local GPU/CPU engine, Real-ESRGAN model, tile size and face restoration strength",
         )
          
         self.row2_frame = ctk.CTkFrame(self.upscale_settings_frame.content, fg_color="transparent") 
@@ -994,6 +1245,71 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             hover_color=ACCENT_HOVER, 
         ) 
         self.checkbox_limit_size.pack(anchor="w", padx=5) 
+
+        self.complete_pipeline_card = CardFrame(
+            self.work_scroll,
+            title="Complete Process Pipeline",
+            subtitle="Enable each stage and independently choose Online or Offline processing",
+        )
+        pipeline = self.complete_pipeline_card.content
+        pipeline.grid_columnconfigure(2, weight=1)
+
+        self.complete_create_check = ctk.CTkCheckBox(
+            pipeline, text="1. CREATE IMAGES", variable=self.complete_create_enabled
+        )
+        self.complete_create_check.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=6)
+        self.complete_create_mode_menu = ctk.CTkOptionMenu(
+            pipeline, values=["Offline", "Online"], variable=self.complete_create_mode,
+            command=lambda _value: self.update_complete_model_lists(), width=120,
+        )
+        self.complete_create_mode_menu.grid(row=0, column=1, padx=8, pady=6)
+        self.complete_create_model_menu = ctk.CTkOptionMenu(
+            pipeline, values=list(OFFLINE_IMAGE_MODELS), variable=self.complete_create_model
+        )
+        self.complete_create_model_menu.grid(row=0, column=2, sticky="ew", padx=(8, 0), pady=6)
+        self.complete_prompt_entry = ctk.CTkEntry(
+            pipeline,
+            textvariable=self.complete_create_prompt,
+            placeholder_text="Prompt used when image creation is enabled",
+        )
+        self.complete_prompt_entry.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+
+        self.complete_upscale_check = ctk.CTkCheckBox(
+            pipeline, text="2. UPSCALE", variable=self.complete_upscale_enabled
+        )
+        self.complete_upscale_check.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=6)
+        self.complete_upscale_mode_menu = ctk.CTkOptionMenu(
+            pipeline, values=["Offline", "Online"], variable=self.complete_upscale_mode,
+            command=lambda _value: self.update_complete_model_lists(), width=120,
+        )
+        self.complete_upscale_mode_menu.grid(row=2, column=1, padx=8, pady=6)
+        self.complete_upscale_model_menu = ctk.CTkOptionMenu(
+            pipeline, values=self._offline_upscale_models(), variable=self.complete_upscale_model
+        )
+        self.complete_upscale_model_menu.grid(row=2, column=2, sticky="ew", padx=(8, 0), pady=6)
+
+        self.complete_metadata_check = ctk.CTkCheckBox(
+            pipeline, text="3. METADATA", variable=self.complete_metadata_enabled
+        )
+        self.complete_metadata_check.grid(row=3, column=0, sticky="w", padx=(0, 10), pady=6)
+        self.complete_metadata_mode_menu = ctk.CTkOptionMenu(
+            pipeline, values=["Offline", "Online"], variable=self.complete_metadata_mode,
+            command=lambda _value: self.update_complete_model_lists(), width=120,
+        )
+        self.complete_metadata_mode_menu.grid(row=3, column=1, padx=8, pady=6)
+        self.complete_metadata_model_menu = ctk.CTkOptionMenu(
+            pipeline,
+            values=self._online_metadata_models(),
+            variable=self.complete_metadata_model,
+            command=lambda _value: self.update_complete_model_lists(),
+        )
+        self.complete_metadata_model_menu.grid(row=3, column=2, sticky="ew", padx=(8, 0), pady=6)
+        self.complete_metadata_custom_entry = ctk.CTkEntry(
+            pipeline,
+            textvariable=self.custom_model_name,
+            placeholder_text="Enter exact API model ID, e.g. gemini-3.1-flash-lite-preview",
+        )
+        self.complete_pipeline_card.pack(fill="x", pady=(10, 5))
  
         self.start_btn = ctk.CTkButton( 
             self.work_scroll, 
@@ -1115,7 +1431,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.lbl_key.pack(anchor="w", pady=(0, 4)) 
         self.entry_key = ctk.CTkEntry( 
             self.key_sub_frame, 
-            textvariable=self.api_key, 
+            textvariable=self.google_api_key, 
             placeholder_text="Enter secret API key...", 
             show="*", 
             height=35, 
@@ -1151,13 +1467,54 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.entry_custom_model = ctk.CTkEntry( 
             self.custom_model_frame, 
             textvariable=self.custom_model_name, 
-            placeholder_text="Enter exact identifier (e.g. gemini-3.1-flash-lite-preview)", 
+            placeholder_text="Enter exact identifier (e.g. gemini-3.5-flash-lite)", 
             height=35, 
         ) 
         self.entry_custom_model.pack(fill="x") 
  
         self.update_model_dropdown_list() 
 
+        self.backend_card = CardFrame(self.settings_frame, title="Online / Offline AI Backends")
+        self.backend_card.pack(fill="x", pady=(0, 15))
+        backend = self.backend_card.content
+        backend.grid_columnconfigure(1, weight=1)
+
+        self.lbl_metadata_mode = ctk.CTkLabel(backend, text="METADATA MODE", font=ctk.CTkFont(size=12, weight="bold"))
+        self.lbl_metadata_mode.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.metadata_mode_menu = ctk.CTkOptionMenu(
+            backend, values=["Online", "Offline"], variable=self.metadata_mode,
+            command=lambda _value: self.update_metadata_backend_ui(),
+        )
+        self.metadata_mode_menu.grid(row=0, column=1, sticky="ew", pady=5)
+        self.lbl_offline_metadata_model = ctk.CTkLabel(backend, text="OFFLINE METADATA MODEL", font=ctk.CTkFont(size=12, weight="bold"))
+        self.lbl_offline_metadata_model.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.offline_metadata_model_menu = ctk.CTkOptionMenu(
+            backend, values=list(OFFLINE_METADATA_MODELS), variable=self.offline_metadata_model
+        )
+        self.offline_metadata_model_menu.grid(row=1, column=1, sticky="ew", pady=5)
+
+        self.lbl_stability_key = ctk.CTkLabel(backend, text="STABILITY AI API KEY", font=ctk.CTkFont(size=12, weight="bold"))
+        self.lbl_stability_key.grid(row=2, column=0, sticky="w", padx=(0, 12), pady=5)
+        self.entry_stability_key = ctk.CTkEntry(
+            backend, textvariable=self.stability_api_key, show="*", placeholder_text="Stability AI API key"
+        )
+        self.entry_stability_key.grid(row=2, column=1, sticky="ew", pady=5)
+
+        self.lbl_upscale_mode = ctk.CTkLabel(backend, text="UPSCALE MODE", font=ctk.CTkFont(size=12, weight="bold"))
+        self.lbl_upscale_mode.grid(row=3, column=0, sticky="w", padx=(0, 12), pady=5)
+        upscale_backend_row = ctk.CTkFrame(backend, fg_color="transparent")
+        upscale_backend_row.grid(row=3, column=1, sticky="ew", pady=5)
+        upscale_backend_row.grid_columnconfigure(1, weight=1)
+        self.upscale_mode_menu = ctk.CTkOptionMenu(
+            upscale_backend_row, values=["Offline", "Online"], variable=self.upscale_mode,
+            command=lambda _value: self.update_upscale_backend_ui(), width=120,
+        )
+        self.upscale_mode_menu.grid(row=0, column=0, padx=(0, 8))
+        self.online_upscale_model_menu = ctk.CTkOptionMenu(
+            upscale_backend_row, values=list(ONLINE_UPSCALE_MODELS), variable=self.online_upscale_model
+        )
+        self.online_upscale_model_menu.grid(row=0, column=1, sticky="ew")
+ 
         # Language Settings Card
         self.lang_card = CardFrame(self.settings_frame, title="App Settings")
         self.lang_card.pack(fill="x", pady=(0, 15))
@@ -1336,45 +1693,59 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         model_grid = self.image_model_card.content
         model_grid.grid_columnconfigure(1, weight=1)
 
+        image_backend_row = ctk.CTkFrame(model_grid, fg_color="transparent")
+        image_backend_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        image_backend_row.grid_columnconfigure(1, weight=1)
+        self.image_mode_menu = ctk.CTkOptionMenu(
+            image_backend_row, values=["Offline", "Online"], variable=self.image_mode,
+            command=lambda _value: self.update_image_generation_models(), width=120,
+        )
+        self.image_mode_menu.grid(row=0, column=0, padx=(0, 8))
+        self.image_provider_menu = ctk.CTkOptionMenu(
+            image_backend_row, values=list(ONLINE_IMAGE_MODELS), variable=self.image_online_provider,
+            command=lambda _value: self.update_image_generation_models(),
+        )
+        self.image_provider_menu.grid(row=0, column=1, sticky="ew")
+
         self.lbl_generation_device = ctk.CTkLabel(
             model_grid, text="COMPUTE DEVICE", font=ctk.CTkFont(size=12, weight="bold")
         )
-        self.lbl_generation_device.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=(0, 10))
+        self.lbl_generation_device.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=(0, 10))
         self.image_device_menu = ctk.CTkOptionMenu(
             model_grid,
             values=["Auto", "CUDA", "MPS", "CPU"],
             variable=self.image_device,
             width=180,
         )
-        self.image_device_menu.grid(row=0, column=1, sticky="w", pady=(0, 10))
+        self.image_device_menu.grid(row=1, column=1, sticky="w", pady=(0, 10))
 
         self.lbl_generation_model = ctk.CTkLabel(
             model_grid,
             text="MODEL ID OR LOCAL MODEL FOLDER",
             font=ctk.CTkFont(size=12, weight="bold"),
         )
-        self.lbl_generation_model.grid(row=1, column=0, columnspan=2, sticky="w")
-        self.image_model_entry = ctk.CTkEntry(
+        self.lbl_generation_model.grid(row=2, column=0, columnspan=2, sticky="w")
+        self.image_model_entry = ctk.CTkOptionMenu(
             model_grid,
-            textvariable=self.image_model_source,
+            variable=self.image_model_source,
+            values=list(OFFLINE_IMAGE_MODELS),
             height=36,
-            placeholder_text=DEFAULT_MODEL,
         )
-        self.image_model_entry.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 10))
+        self.image_model_entry.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 10))
 
         self.image_offline_checkbox = ctk.CTkCheckBox(
             model_grid,
             text="Offline only (use an already downloaded/local model)",
             variable=self.image_offline_only,
         )
-        self.image_offline_checkbox.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        self.image_offline_checkbox.grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
         self.lbl_generation_output = ctk.CTkLabel(
             model_grid, text="OUTPUT FOLDER", font=ctk.CTkFont(size=12, weight="bold")
         )
-        self.lbl_generation_output.grid(row=4, column=0, columnspan=2, sticky="w")
+        self.lbl_generation_output.grid(row=5, column=0, columnspan=2, sticky="w")
         output_row = ctk.CTkFrame(model_grid, fg_color="transparent")
-        output_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        output_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         output_row.grid_columnconfigure(0, weight=1)
         self.image_output_entry = ctk.CTkEntry(
             output_row, textvariable=self.image_output_folder, height=36
@@ -1622,41 +1993,172 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
     def on_provider_change(self, choice): 
         if choice == "Google Gemini": 
-            self.model_name.set("gemini-3.1-flash-lite-preview") 
+            self.model_name.set(DEFAULT_ONLINE_METADATA_MODEL) 
+            self.entry_key.configure(textvariable=self.google_api_key)
         else: 
-            self.model_name.set("gpt-4o") 
+            self.model_name.set(next(iter(ONLINE_METADATA_MODELS["OpenAI"].values()))) 
+            self.entry_key.configure(textvariable=self.openai_api_key)
         self.update_model_dropdown_list() 
         self.save_config() 
  
     def on_model_change(self, choice): 
-        if choice == "Custom model...": 
+        if choice in ["Custom model...", "Vlastní model..."]: 
             self.custom_model_frame.pack(fill="x", pady=(5, 15)) 
+            self.work_custom_model_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 5))
         else: 
             self.custom_model_frame.pack_forget() 
+            self.work_custom_model_frame.grid_forget()
         self.save_config() 
  
     def update_model_dropdown_list(self): 
         if self.ai_provider.get() == "Google Gemini": 
-            list_models = [ 
-                "gemini-3.1-flash-lite-preview", 
-                "gemini-2.5-flash", 
-                "gemini-2.5-pro", 
-                "gemini-1.5-flash", 
-                "Custom model...", 
-            ] 
+            list_models = list(ONLINE_METADATA_MODELS["Google Gemini"].values()) + ["Custom model..."]
         else: 
-            list_models = [ 
-                "gpt-4o", 
-                "gpt-4o-mini", 
-                "gpt-4-turbo", 
-                "gpt-3.5-turbo", 
-                "Custom model...", 
-            ] 
+            list_models = list(ONLINE_METADATA_MODELS["OpenAI"].values()) + ["Custom model..."]
         self.dropdown_model.configure(values=list_models) 
+        self.work_metadata_model_menu.configure(values=list_models)
+        if self.model_name.get() not in list_models:
+            self.model_name.set(list_models[0])
         if self.model_name.get() == "Custom model...": 
             self.custom_model_frame.pack(fill="x", pady=(5, 15)) 
+            self.work_custom_model_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 5))
         else: 
             self.custom_model_frame.pack_forget() 
+            self.work_custom_model_frame.grid_forget()
+
+    @staticmethod
+    def _offline_upscale_models():
+        return [
+            "RealESRGAN_x4plus",
+            "RealESRGAN_x2plus",
+            "RealESRNet_x4plus",
+            "realesr-general-wdn-x4v3",
+            "realesr-general-x4v3",
+            "RealESRGAN_x4plus_anime_6B",
+        ]
+
+    @staticmethod
+    def _online_metadata_models():
+        profiles = [
+            f"{provider} | {model_id}"
+            for provider, models in ONLINE_METADATA_MODELS.items()
+            for model_id in models.values()
+        ]
+        profiles.extend([
+            "Google Gemini | Custom model...",
+            "OpenAI | Custom model...",
+        ])
+        return profiles
+
+    @staticmethod
+    def _online_generation_models():
+        return [
+            f"{provider} | {label}"
+            for provider, models in ONLINE_IMAGE_MODELS.items()
+            for label in models
+        ]
+
+    @staticmethod
+    def _set_menu_values(menu, variable, values):
+        menu.configure(values=values)
+        if variable.get() not in values:
+            variable.set(values[0])
+
+    def update_metadata_backend_ui(self):
+        offline = self.metadata_mode.get() == "Offline"
+        self.offline_metadata_model_menu.configure(state="normal" if offline else "disabled")
+        self.work_offline_metadata_model_menu.configure(state="normal" if offline else "disabled")
+        self.dropdown_provider.configure(state="disabled" if offline else "normal")
+        self.dropdown_model.configure(state="disabled" if offline else "normal")
+        self.work_metadata_provider_menu.configure(state="disabled" if offline else "normal")
+        self.work_metadata_model_menu.configure(state="disabled" if offline else "normal")
+        if offline:
+            self.work_custom_model_frame.grid_forget()
+        elif self.model_name.get() in ["Custom model...", "Vlastní model..."]:
+            self.work_custom_model_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 5))
+
+    def update_upscale_backend_ui(self):
+        online = self.upscale_mode.get() == "Online"
+        self.online_upscale_model_menu.configure(state="normal" if online else "disabled")
+        self.work_online_upscale_model_menu.configure(state="normal" if online else "disabled")
+        self.dropdown_umodel.configure(state="disabled" if online else "normal")
+
+    def _sync_complete_upscale_model(self, *_args):
+        """Keep the shared Upscale Settings model aligned with Complete Process."""
+        if self.complete_upscale_mode.get() != "Offline":
+            return
+        selected_model = self.complete_upscale_model.get()
+        if selected_model in self._offline_upscale_models():
+            self.upscale_model.set(selected_model)
+
+    def update_complete_model_lists(self):
+        create_values = (
+            self._online_generation_models()
+            if self.complete_create_mode.get() == "Online"
+            else list(OFFLINE_IMAGE_MODELS)
+        )
+        upscale_values = (
+            list(ONLINE_UPSCALE_MODELS)
+            if self.complete_upscale_mode.get() == "Online"
+            else self._offline_upscale_models()
+        )
+        metadata_values = (
+            self._online_metadata_models()
+            if self.complete_metadata_mode.get() == "Online"
+            else list(OFFLINE_METADATA_MODELS)
+        )
+        self._set_menu_values(self.complete_create_model_menu, self.complete_create_model, create_values)
+        self._set_menu_values(self.complete_upscale_model_menu, self.complete_upscale_model, upscale_values)
+        self._set_menu_values(self.complete_metadata_model_menu, self.complete_metadata_model, metadata_values)
+        selected_metadata = self.complete_metadata_model.get()
+        custom_metadata = (
+            self.complete_metadata_mode.get() == "Online"
+            and selected_metadata.endswith(" | Custom model...")
+        )
+        if custom_metadata:
+            self.complete_metadata_custom_entry.grid(
+                row=4, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=(0, 8)
+            )
+        else:
+            self.complete_metadata_custom_entry.grid_forget()
+
+    def update_image_generation_models(self):
+        online = self.image_mode.get() == "Online"
+        self.image_provider_menu.configure(state="normal" if online else "disabled")
+        self.image_device_menu.configure(state="disabled" if online else "normal")
+        self.image_offline_checkbox.configure(state="disabled" if online else "normal")
+        values = (
+            list(ONLINE_IMAGE_MODELS[self.image_online_provider.get()])
+            if online
+            else list(OFFLINE_IMAGE_MODELS)
+        )
+        self._set_menu_values(self.image_model_entry, self.image_model_source, values)
+
+    @staticmethod
+    def _split_profile(value, default_provider=""):
+        if " | " in value:
+            return value.split(" | ", 1)
+        return default_provider, value
+
+    def _provider_key(self, provider):
+        if provider in {"Google Gemini", "Google"}:
+            return self.google_api_key.get()
+        if provider in {"OpenAI", "OpenAI ChatGPT"}:
+            return self.openai_api_key.get()
+        if provider == "Stability AI":
+            return self.stability_api_key.get()
+        return ""
+
+    @staticmethod
+    def _image_device_from_compute(value):
+        lowered = (value or "").lower()
+        if "cuda" in lowered:
+            return "cuda"
+        if "mps" in lowered:
+            return "mps"
+        if lowered == "cpu":
+            return "cpu"
+        return "auto"
  
     def select_page(self, page_id): 
         if self.processing and page_id in ["settings", "photo_trends", "generate_images", "about"]: 
@@ -1685,24 +2187,31 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         if page_id in ["1", "2", "3"]: 
             self.current_mode = page_id 
             self.work_frame.pack(fill="both", expand=True) 
+            self.upscale_backend_work_card.pack_forget()
+            self.metadata_backend_work_card.pack_forget()
             t = TRANSLATIONS[self.language.get()]
             if page_id == "1": 
+                self.complete_pipeline_card.pack_forget()
                 self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
                 self.upscale_settings_frame.pack(fill="both", expand=True, pady=(0, 15), before=self.row5_frame) 
+                self.upscale_backend_work_card.pack(fill="x", pady=(0, 15), before=self.upscale_settings_frame)
                 self.work_title.configure( 
                     text=t["mode_upscale_only"]
                 ) 
                 self._nav_btn_active(self.btn_zveitsit) 
                 self.set_status(t["status_upscale"], ("#d5e8f7", "#1e3a5f")) 
             elif page_id == "2": 
+                self.complete_pipeline_card.pack_forget()
                 self.upscale_settings_frame.pack_forget() 
                 self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
+                self.metadata_backend_work_card.pack(fill="x", pady=(0, 15), before=self.row5_frame)
                 self.work_title.configure( 
                     text=t["mode_metadata_only"]
                 ) 
                 self._nav_btn_active(self.btn_metadata) 
                 self.set_status(t["status_metadata"], ("#e8dff5", "#2d2440")) 
             elif page_id == "3": 
+                self.complete_pipeline_card.pack(fill="x", pady=(10, 5), before=self.start_btn)
                 self.row5_frame.pack(fill="x", pady=(10, 5), before=self.start_btn)
                 self.upscale_settings_frame.pack(fill="both", expand=True, pady=(0, 15), before=self.row5_frame) 
                 self.work_title.configure( 
@@ -1781,6 +2290,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             options = {
                 "prompt": prompt,
                 "negative_prompt": self.image_negative_text.get("1.0", tk.END).strip(),
+                "mode": self.image_mode.get(),
+                "provider": self.image_online_provider.get(),
                 "model_source": self.image_model_source.get().strip(),
                 "output_dir": self.image_output_folder.get().strip(),
                 "device": self.image_device.get().lower(),
@@ -1794,6 +2305,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             }
             if not options["output_dir"]:
                 raise ValueError("Output folder is empty.")
+            if options["mode"] == "Online" and not self._provider_key(options["provider"]):
+                raise ValueError(f"Missing {options['provider']} API key in Settings.")
         except (TypeError, ValueError) as exc:
             messagebox.showerror("Invalid settings", str(exc))
             return
@@ -1810,9 +2323,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
     def _image_generation_worker(self, options):
         try:
-            if self.image_generator is None:
-                self.image_generator = OfflineImageGenerator(logger=self.log)
-
             def report(value, path):
                 def update():
                     self.image_generation_progress.set(value)
@@ -1820,7 +2330,35 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     self._show_generated_preview(path)
                 self.run_on_ui(update)
 
-            paths = self.image_generator.generate(progress=report, **options)
+            mode = options.pop("mode")
+            provider = options.pop("provider")
+            if mode == "Offline":
+                if self.image_generator is None:
+                    self.image_generator = OfflineImageGenerator(logger=self.log)
+                options["model_source"] = OFFLINE_IMAGE_MODELS.get(
+                    options["model_source"], options["model_source"]
+                )
+                paths = self.image_generator.generate(progress=report, **options)
+            else:
+                model_choice = options["model_source"]
+                output_dir = options["output_dir"]
+                prompt = options["prompt"]
+                width, height = options["width"], options["height"]
+                divisor = max(1, math.gcd(width, height))
+                aspect_ratio = f"{width // divisor}:{height // divisor}"
+                paths = []
+                for index in range(1, options["count"] + 1):
+                    image = generate_online_image(
+                        provider=provider,
+                        model_choice=model_choice,
+                        api_key=self._provider_key(provider),
+                        prompt=prompt,
+                        aspect_ratio=aspect_ratio,
+                    )
+                    target = unique_output_path(output_dir, prompt, index)
+                    image.save(target, "JPEG", quality=100, subsampling=0, dpi=(300, 300))
+                    paths.append(target)
+                    report(index / options["count"], target)
             if paths:
                 self.log(f"[OK] Generated {len(paths)} image(s) in {Path(paths[0]).parent}")
         except Exception as exc:
@@ -1894,14 +2432,14 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         return "break" 
 
     def _nav_btn_idle(self, btn): 
-        font_size = 11 if btn is getattr(self, "btn_generate_images", None) else 14
+        font_size = 14
         btn.configure( 
             fg_color="transparent", 
             font=ctk.CTkFont(family="Segoe UI", size=font_size, weight="normal"), 
         ) 
 
     def _nav_btn_active(self, btn):
-        font_size = 11 if btn is getattr(self, "btn_generate_images", None) else 14
+        font_size = 14
         btn.configure(
             fg_color=(ACCENT_COLOR, ACCENT_HOVER),
             text_color="white",
@@ -1989,6 +2527,26 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.f_btn.configure(text=t["btn_browse"])
 
         self.upscale_settings_frame.update_title_and_subtitle(t["card_upscale_settings_title"], t["card_upscale_settings_sub"])
+        self.upscale_backend_work_card.update_title_and_subtitle(
+            t["card_direct_backend_title"], t["card_upscale_backend_sub"]
+        )
+        self.metadata_backend_work_card.update_title_and_subtitle(
+            t["card_direct_backend_title"], t["card_metadata_backend_sub"]
+        )
+        self.work_upscale_mode_label.configure(text=t["lbl_processing_mode"])
+        self.work_online_upscale_label.configure(text=t["lbl_online_model"])
+        self.work_metadata_mode_label.configure(text=t["lbl_processing_mode"])
+        self.work_offline_metadata_label.configure(text=t["lbl_offline_metadata_model"])
+        self.work_metadata_provider_label.configure(text=t["lbl_platform"])
+        self.work_metadata_model_label.configure(text=t["lbl_model"])
+        self.work_custom_model_label.configure(text=t["lbl_custom_model"])
+        self.work_custom_model_entry.configure(placeholder_text=t["placeholder_custom_model"])
+        self.complete_pipeline_card.update_title_and_subtitle(t["card_complete_pipeline"])
+        self.complete_create_check.configure(text=t["complete_create"])
+        self.complete_upscale_check.configure(text=t["complete_upscale"])
+        self.complete_metadata_check.configure(text=t["complete_metadata"])
+        self.complete_prompt_entry.configure(placeholder_text=t["complete_prompt"])
+        self.complete_metadata_custom_entry.configure(placeholder_text=t["placeholder_custom_model"])
         self.lbl_engine.configure(text=t["lbl_compute_engine"])
         
         # Engine dropdown value mapping
@@ -2046,6 +2604,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.lbl_model.configure(text=t["lbl_model"])
         self.lbl_custom_model.configure(text=t["lbl_custom_model"])
         self.entry_custom_model.configure(placeholder_text=t["placeholder_custom_model"])
+        self.backend_card.update_title_and_subtitle(t["card_backend_title"])
+        self.lbl_metadata_mode.configure(text=t["lbl_metadata_mode"])
+        self.lbl_offline_metadata_model.configure(text=t["lbl_offline_metadata_model"])
+        self.lbl_stability_key.configure(text=t["lbl_stability_key"])
+        self.lbl_upscale_mode.configure(text=t["lbl_upscale_mode"])
         
         if hasattr(self, "lang_card") and self.lang_card:
             self.lang_card.update_title_and_subtitle(t["card_app_settings_title"])
@@ -2124,9 +2687,13 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     data = json.load(f) 
                     self.language.set(data.get("language", "English"))
                     self.ai_provider.set(data.get("ai_provider", "Google Gemini")) 
-                    self.api_key.set(data.get("api_key", "")) 
+                    legacy_key = data.get("api_key", "")
+                    self.api_key.set(legacy_key)
+                    self.google_api_key.set(data.get("google_api_key", legacy_key if self.ai_provider.get() == "Google Gemini" else ""))
+                    self.openai_api_key.set(data.get("openai_api_key", legacy_key if self.ai_provider.get() != "Google Gemini" else ""))
+                    self.stability_api_key.set(data.get("stability_api_key", ""))
                     self.model_name.set( 
-                        data.get("model_name", "gemini-3.1-flash-lite-preview") 
+                        data.get("model_name", DEFAULT_ONLINE_METADATA_MODEL) 
                     ) 
                     self.custom_model_name.set(data.get("custom_model_name", "")) 
                     folder_candidate = data.get("selected_folder", "")
@@ -2140,6 +2707,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     self.tile_size.set(data.get("tile_size", "Medium Memory (Tile 256)")) 
                     self.face_fix_weight.set(data.get("face_fix_weight", 0.97)) 
                     self.limit_file_size.set(data.get("limit_file_size", True))
+                    self.metadata_mode.set(data.get("metadata_mode", "Online"))
+                    self.offline_metadata_model.set(data.get("offline_metadata_model", next(iter(OFFLINE_METADATA_MODELS))))
+                    self.upscale_mode.set(data.get("upscale_mode", "Offline"))
+                    self.online_upscale_model.set(data.get("online_upscale_model", next(iter(ONLINE_UPSCALE_MODELS))))
                     self.image_model_source.set(data.get("image_model_source", DEFAULT_MODEL))
                     self.image_device.set(data.get("image_device", "Auto"))
                     self.image_output_folder.set(
@@ -2151,6 +2722,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     self.image_guidance.set(data.get("image_guidance", "7.0"))
                     self.image_seed.set(data.get("image_seed", "-1"))
                     self.image_count.set(data.get("image_count", "1"))
+                    self.image_mode.set(data.get("image_mode", "Offline"))
+                    self.image_online_provider.set(data.get("image_online_provider", "Stability AI"))
+                    self.complete_create_enabled.set(data.get("complete_create_enabled", False))
+                    self.complete_create_mode.set(data.get("complete_create_mode", "Offline"))
+                    self.complete_create_model.set(data.get("complete_create_model", next(iter(OFFLINE_IMAGE_MODELS))))
+                    self.complete_create_prompt.set(data.get("complete_create_prompt", ""))
+                    self.complete_upscale_enabled.set(data.get("complete_upscale_enabled", True))
+                    self.complete_upscale_mode.set(data.get("complete_upscale_mode", "Offline"))
+                    self.complete_upscale_model.set(data.get("complete_upscale_model", "RealESRGAN_x4plus"))
+                    self.complete_metadata_enabled.set(data.get("complete_metadata_enabled", True))
+                    self.complete_metadata_mode.set(data.get("complete_metadata_mode", "Online"))
+                    self.complete_metadata_model.set(data.get("complete_metadata_model", DEFAULT_ONLINE_METADATA_PROFILE))
             except (OSError, json.JSONDecodeError, KeyError): 
                 pass 
 
@@ -2159,6 +2742,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "language": self.language.get(),
             "ai_provider": self.ai_provider.get(), 
             "api_key": self.api_key.get(), 
+            "google_api_key": self.google_api_key.get(),
+            "openai_api_key": self.openai_api_key.get(),
+            "stability_api_key": self.stability_api_key.get(),
             "model_name": self.model_name.get(), 
             "custom_model_name": self.custom_model_name.get(), 
             "selected_folder": self.selected_folder.get(), 
@@ -2168,6 +2754,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "tile_size": self.tile_size.get(), 
             "face_fix_weight": self.face_fix_weight.get(), 
             "limit_file_size": self.limit_file_size.get(), 
+            "metadata_mode": self.metadata_mode.get(),
+            "offline_metadata_model": self.offline_metadata_model.get(),
+            "upscale_mode": self.upscale_mode.get(),
+            "online_upscale_model": self.online_upscale_model.get(),
             "image_model_source": self.image_model_source.get(),
             "image_device": self.image_device.get(),
             "image_output_folder": self.image_output_folder.get(),
@@ -2177,6 +2767,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "image_guidance": self.image_guidance.get(),
             "image_seed": self.image_seed.get(),
             "image_count": self.image_count.get(),
+            "image_mode": self.image_mode.get(),
+            "image_online_provider": self.image_online_provider.get(),
+            "complete_create_enabled": self.complete_create_enabled.get(),
+            "complete_create_mode": self.complete_create_mode.get(),
+            "complete_create_model": self.complete_create_model.get(),
+            "complete_create_prompt": self.complete_create_prompt.get(),
+            "complete_upscale_enabled": self.complete_upscale_enabled.get(),
+            "complete_upscale_mode": self.complete_upscale_mode.get(),
+            "complete_upscale_model": self.complete_upscale_model.get(),
+            "complete_metadata_enabled": self.complete_metadata_enabled.get(),
+            "complete_metadata_mode": self.complete_metadata_mode.get(),
+            "complete_metadata_model": self.complete_metadata_model.get(),
         } 
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
@@ -2202,21 +2804,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         ): 
             self.log(f"[!] {self.t('msg_error_folder')}") 
             return 
-        if self.current_mode in ["2", "3"] and not self.api_key.get(): 
-            self.log(f"[!] {self.t('msg_error_apikey')}") 
-            return 
- 
-        self.processing = True 
-        self.set_status(self.t("status_processing"), ("#fdebd0", "#4a3b1e")) 
-        self.run_on_ui(lambda: self.start_btn.configure( 
-            state="disabled", text=self.t("btn_working"), fg_color="gray" 
-        )) 
         options = {
             "mode": self.current_mode,
             "folder": self.selected_folder.get(),
             "language": self.language.get(),
             "provider": self.ai_provider.get(),
-            "api_key": self.api_key.get(),
             "model": self.model_name.get(),
             "custom_model": self.custom_model_name.get().strip(),
             "compute_engine": self.compute_engine.get(),
@@ -2225,7 +2817,57 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "tile_size": self.tile_size.get(),
             "face_fix_weight": self.face_fix_weight.get(),
             "limit_file_size": self.limit_file_size.get(),
+            "metadata_mode": self.metadata_mode.get(),
+            "offline_metadata_model": self.offline_metadata_model.get(),
+            "upscale_mode": self.upscale_mode.get(),
+            "online_upscale_model": self.online_upscale_model.get(),
+            "complete_create_enabled": self.complete_create_enabled.get(),
+            "complete_create_mode": self.complete_create_mode.get(),
+            "complete_create_model": self.complete_create_model.get(),
+            "complete_create_prompt": self.complete_create_prompt.get().strip(),
+            "complete_upscale_enabled": self.complete_upscale_enabled.get(),
+            "complete_upscale_mode": self.complete_upscale_mode.get(),
+            "complete_upscale_model": self.complete_upscale_model.get(),
+            "complete_metadata_enabled": self.complete_metadata_enabled.get(),
+            "complete_metadata_mode": self.complete_metadata_mode.get(),
+            "complete_metadata_model": self.complete_metadata_model.get(),
+            "google_api_key": self.google_api_key.get(),
+            "openai_api_key": self.openai_api_key.get(),
+            "stability_api_key": self.stability_api_key.get(),
         }
+
+        required = []
+        if self.current_mode == "2" and options["metadata_mode"] == "Online":
+            required.append(options["provider"])
+        if self.current_mode == "1" and options["upscale_mode"] == "Online":
+            required.append("Stability AI")
+        if self.current_mode == "3":
+            if not any((options["complete_create_enabled"], options["complete_upscale_enabled"], options["complete_metadata_enabled"])):
+                self.log("[!] Enable at least one Complete Process stage.")
+                return
+            if options["complete_create_enabled"]:
+                if not options["complete_create_prompt"]:
+                    self.log("[!] Complete Process image creation needs a text prompt.")
+                    return
+                if options["complete_create_mode"] == "Online":
+                    required.append(self._split_profile(options["complete_create_model"])[0])
+            if options["complete_upscale_enabled"] and options["complete_upscale_mode"] == "Online":
+                required.append("Stability AI")
+            if options["complete_metadata_enabled"] and options["complete_metadata_mode"] == "Online":
+                if options["complete_metadata_model"].endswith(" | Custom model...") and not options["custom_model"]:
+                    self.log(f"[!] {self.t('msg_error_custom_model')}")
+                    return
+                required.append(self._split_profile(options["complete_metadata_model"], options["provider"])[0])
+        missing = [provider for provider in dict.fromkeys(required) if not self._provider_key(provider)]
+        if missing:
+            self.log(f"[!] Missing API key(s) in Settings: {', '.join(missing)}")
+            return
+
+        self.processing = True 
+        self.set_status(self.t("status_processing"), ("#fdebd0", "#4a3b1e")) 
+        self.run_on_ui(lambda: self.start_btn.configure( 
+            state="disabled", text=self.t("btn_working"), fg_color="gray" 
+        )) 
         threading.Thread(target=self.process_worker, args=(options,), daemon=True).start() 
  
     def process_worker(self, options): 
@@ -2233,23 +2875,43 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         folder = options["folder"]
         language = options["language"]
         provider = options["provider"]
-        api_key = options["api_key"]
- 
+        use_create = mode == "3" and options["complete_create_enabled"]
+        use_upscale = mode == "1" or (mode == "3" and options["complete_upscale_enabled"])
+        use_metadata = mode == "2" or (mode == "3" and options["complete_metadata_enabled"])
+        upscale_mode = options["upscale_mode"] if mode == "1" else options["complete_upscale_mode"]
+        upscale_model_choice = options["upscale_model"] if mode == "1" and upscale_mode == "Offline" else (
+            options["online_upscale_model"] if mode == "1" else options["complete_upscale_model"]
+        )
+        metadata_mode = options["metadata_mode"] if mode == "2" else options["complete_metadata_mode"]
+
         final_model = options["model"]
-        if final_model in ["Custom model...", "Vlastní model..."]: 
+        if use_metadata and metadata_mode == "Online" and mode == "2" and final_model in ["Custom model...", "Vlastní model..."]: 
             final_model = options["custom_model"]
             if not final_model: 
                 self.log(f"[!] {self.t('msg_error_custom_model')}") 
                 self.reset_ui() 
                 return 
  
-        self.log( 
-            f">> {'Active profile' if language == 'English' else 'Aktivní profil'}: "
-            f"[{provider}] -> {'Module' if language == 'English' else 'Model'} [{final_model}]" 
-        ) 
+        if use_metadata:
+            if metadata_mode == "Offline":
+                provider = "Offline"
+                final_model = options["offline_metadata_model"] if mode == "2" else options["complete_metadata_model"]
+            elif mode == "3":
+                provider, final_model = self._split_profile(options["complete_metadata_model"], provider)
+                if final_model in ["Custom model...", "Vlastní model..."]:
+                    final_model = options["custom_model"]
+            api_key = {
+                "Google Gemini": options["google_api_key"],
+                "OpenAI": options["openai_api_key"],
+                "OpenAI ChatGPT": options["openai_api_key"],
+            }.get(provider, "")
+            self.log(
+                f">> {'Metadata profile' if language == 'English' else 'Profil metadat'}: "
+                f"[{metadata_mode} / {provider}] -> [{final_model}]"
+            )
  
         upsampler, face_enhancer = (None, None) 
-        if mode in ["1", "3"]: 
+        if use_upscale and upscale_mode == "Offline": 
             selected_engine = options["compute_engine"]
             target_device = "cpu" 
             use_half = False 
@@ -2294,7 +2956,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
             self.log(f">> Starting AI engines on unit: {target_device}...") 
             try: 
-                selected_model = options["upscale_model"]
+                selected_model = upscale_model_choice
                 current_scale = 4
                  
                 if selected_model == "RealESRGAN_x2plus":
@@ -2391,6 +3053,48 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             multiplier_val = float(options["upscale_multiplier"].replace("x", "")) 
         except ValueError: 
             multiplier_val = 2.0 
+
+        if use_create:
+            try:
+                prompt = options["complete_create_prompt"]
+                create_mode = options["complete_create_mode"]
+                create_model = options["complete_create_model"]
+                self.log(f">> Creating source image ({create_mode}): {create_model}")
+                if create_mode == "Offline":
+                    if self.image_generator is None:
+                        self.image_generator = OfflineImageGenerator(logger=self.log)
+                    create_source = OFFLINE_IMAGE_MODELS.get(create_model, create_model)
+                    create_width, create_height = recommended_dimensions(create_source)
+                    self.image_generator.generate(
+                        prompt=prompt,
+                        model_source=create_source,
+                        output_dir=folder,
+                        device=self._image_device_from_compute(options["compute_engine"]),
+                        width=create_width,
+                        height=create_height,
+                        steps=25,
+                        guidance_scale=7.0,
+                        count=1,
+                    )
+                else:
+                    create_provider, create_label = self._split_profile(create_model)
+                    image = generate_online_image(
+                        provider=create_provider,
+                        model_choice=create_label,
+                        api_key={
+                            "Google Gemini": options["google_api_key"],
+                            "OpenAI": options["openai_api_key"],
+                            "Stability AI": options["stability_api_key"],
+                        }.get(create_provider, ""),
+                        prompt=prompt,
+                    )
+                    target = unique_output_path(folder, prompt)
+                    image.save(target, "JPEG", quality=100, subsampling=0, dpi=(300, 300))
+                    self.log(f"   [OK] Created: {target}")
+            except Exception as exc:
+                self.log(f"[!] Image creation failed: {exc}")
+                self.reset_ui()
+                return
  
         files = self.collect_image_files(folder) 
         total_files = len(files) 
@@ -2411,22 +3115,33 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
                 current_file = self.gui_process_image_ai( 
                     f_path,
-                    mode in ["1", "3"],
+                    use_upscale,
                     upsampler,
                     face_enhancer,
                     multiplier_val,
                     options["face_fix_weight"],
                     options["limit_file_size"],
+                    {
+                        "api_key": options["stability_api_key"],
+                        "model": upscale_model_choice,
+                    } if use_upscale and upscale_mode == "Online" else None,
                 ) 
  
-                if mode in ["2", "3"]: 
+                if use_metadata: 
                     self.log(self.t("log_gen_tags").format(provider)) 
-                    raw_ai = self.gui_analyze_image_core( 
-                        current_file, 
-                        provider,
-                        api_key,
-                        final_model, 
-                    ) 
+                    if metadata_mode == "Offline":
+                        if self.offline_metadata_generator is None:
+                            self.offline_metadata_generator = OfflineMetadataGenerator(logger=self.log)
+                        raw_ai = self.offline_metadata_generator.analyze(
+                            current_file, final_model, options["compute_engine"]
+                        )
+                    else:
+                        raw_ai = self.gui_analyze_image_core( 
+                            current_file, 
+                            provider,
+                            api_key,
+                            final_model, 
+                        ) 
                     if raw_ai: 
                         if not self.gui_write_metadata(current_file, raw_ai):
                             raise RuntimeError("Generated metadata could not be written")
@@ -2468,6 +3183,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         upscale_multiplier=2.0,
         face_fix_weight=0.97,
         limit_file_size=True,
+        online_upscale_options=None,
     ):
         """Create a new JPG safely. The source image is never modified or deleted."""
         new_jpg_path = safe_output_path(file_path)
@@ -2475,10 +3191,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
         exif_data, iptc_data, xmp_data = None, None, None
         try:
-            with pyexiv2.Image(str(file_path)) as src:
-                exif_data = src.read_exif()
-                iptc_data = src.read_iptc()
-                xmp_data = src.read_xmp()
+            exif_data, iptc_data, xmp_data = read_embedded_metadata(file_path)
         except (OSError, RuntimeError) as metadata_error:
             self.log(f"   [!] Original metadata could not be read: {metadata_error}")
 
@@ -2490,65 +3203,72 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 with self.load_image_path(file_path) as img:
                     img_rgb = img.convert("RGB")
                     if use_upscale:
-                        self.log(
-                            f"   [Fidelity {int(face_fix_weight * 100)}%] "
-                            f"Upscaling resolution ({upscale_multiplier}x) and fixing faces..."
-                        )
-                        # Real-ESRGAN and GFPGAN use OpenCV BGR arrays.
-                        input_bgr = np.array(img_rgb)[:, :, ::-1]
-                        try:
-                            output_bgr, _ = upsampler.enhance(
-                                input_bgr, outscale=upscale_multiplier
+                        if online_upscale_options:
+                            self.log(f"   [Online] Upscaling via Stability AI ({online_upscale_options['model']})...")
+                            img_final = stability_upscale(
+                                img_rgb,
+                                api_key=online_upscale_options["api_key"],
+                                model_choice=online_upscale_options["model"],
                             )
-                        except Exception as upscale_error:
-                            if "out of memory" in str(upscale_error).lower():
-                                if torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
-                                self.log("   [!] Out of memory during upscaling.")
-                            raise
-
-                        if face_enhancer is not None:
+                        else:
+                            self.log(
+                                f"   [Fidelity {int(face_fix_weight * 100)}%] "
+                                f"Upscaling resolution ({upscale_multiplier}x) and fixing faces..."
+                            )
+                            # Real-ESRGAN and GFPGAN use OpenCV BGR arrays.
+                            input_bgr = np.array(img_rgb)[:, :, ::-1]
                             try:
-                                _, _, output_bgr = face_enhancer.enhance(
-                                    output_bgr,
-                                    has_aligned=False,
-                                    only_center_face=False,
-                                    paste_back=True,
-                                    weight=face_fix_weight,
+                                output_bgr, _ = upsampler.enhance(
+                                    input_bgr, outscale=upscale_multiplier
                                 )
-                            except Exception as face_error:
-                                if torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
-                                if "out of memory" in str(face_error).lower():
-                                    self.log("   [!] Face Fix ran out of memory. Retrying on CPU...")
-                                    try:
-                                        cpu_face_enhancer = GFPGANer(
-                                            model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
-                                            upscale=1,
-                                            arch="clean",
-                                            channel_multiplier=2,
-                                            device="cpu",
-                                        )
-                                        _, _, output_bgr = cpu_face_enhancer.enhance(
-                                            output_bgr,
-                                            has_aligned=False,
-                                            only_center_face=False,
-                                            paste_back=True,
-                                            weight=face_fix_weight,
-                                        )
-                                        self.log("   [OK] Face Fix successfully completed on CPU.")
-                                    except Exception as cpu_error:
+                            except Exception as upscale_error:
+                                if "out of memory" in str(upscale_error).lower():
+                                    if torch.cuda.is_available():
+                                        torch.cuda.empty_cache()
+                                    self.log("   [!] Out of memory during upscaling.")
+                                raise
+
+                            if face_enhancer is not None:
+                                try:
+                                    _, _, output_bgr = face_enhancer.enhance(
+                                        output_bgr,
+                                        has_aligned=False,
+                                        only_center_face=False,
+                                        paste_back=True,
+                                        weight=face_fix_weight,
+                                    )
+                                except Exception as face_error:
+                                    if torch.cuda.is_available():
+                                        torch.cuda.empty_cache()
+                                    if "out of memory" in str(face_error).lower():
+                                        self.log("   [!] Face Fix ran out of memory. Retrying on CPU...")
+                                        try:
+                                            cpu_face_enhancer = GFPGANer(
+                                                model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
+                                                upscale=1,
+                                                arch="clean",
+                                                channel_multiplier=2,
+                                                device="cpu",
+                                            )
+                                            _, _, output_bgr = cpu_face_enhancer.enhance(
+                                                output_bgr,
+                                                has_aligned=False,
+                                                only_center_face=False,
+                                                paste_back=True,
+                                                weight=face_fix_weight,
+                                            )
+                                            self.log("   [OK] Face Fix successfully completed on CPU.")
+                                        except Exception as cpu_error:
+                                            self.log(
+                                                f"   [!] CPU Face Fix failed: {cpu_error}. "
+                                                "Saving the upscaled image without Face Fix."
+                                            )
+                                    else:
                                         self.log(
-                                            f"   [!] CPU Face Fix failed: {cpu_error}. "
+                                            f"   [!] Face Fix failed: {face_error}. "
                                             "Saving the upscaled image without Face Fix."
                                         )
-                                else:
-                                    self.log(
-                                        f"   [!] Face Fix failed: {face_error}. "
-                                        "Saving the upscaled image without Face Fix."
-                                    )
-
-                        img_final = Image.fromarray(output_bgr[:, :, ::-1])
+                            img_final = Image.fromarray(output_bgr[:, :, ::-1])
                     else:
                         img_final = img_rgb
 
@@ -2577,13 +3297,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     self.log("   [!] Output remains above 46 MB at quality 80.")
 
             try:
-                with pyexiv2.Image(str(temp_jpg_path)) as dst:
-                    if exif_data:
-                        dst.modify_exif(exif_data)
-                    if iptc_data:
-                        dst.modify_iptc(iptc_data)
-                    if xmp_data:
-                        dst.modify_xmp(xmp_data)
+                write_embedded_metadata(
+                    temp_jpg_path,
+                    exif_data=exif_data,
+                    iptc_data=iptc_data,
+                    xmp_data=xmp_data,
+                )
             except (OSError, RuntimeError) as metadata_error:
                 self.log(f"   [!] Original metadata could not be copied: {metadata_error}")
 
@@ -2635,7 +3354,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                             }, 
                         ] 
                     } 
-                ] 
+                ],
+                "generationConfig": {"responseMimeType": "application/json"},
             } 
             for attempt in range(5): 
                 try: 
@@ -2645,8 +3365,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         candidates = data.get("candidates") or [] 
                         if candidates: 
                             parts = candidates[0].get("content", {}).get("parts") or [] 
-                            if parts and "text" in parts[0]: 
-                                return parts[0]["text"] 
+                            text_parts = [
+                                part["text"] for part in parts
+                                if isinstance(part, dict) and part.get("text")
+                            ]
+                            if text_parts:
+                                return "\n".join(text_parts)
                         self.log("   [!] Gemini returned an empty response.") 
                         return None 
                     
@@ -2688,6 +3412,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     } 
                 ], 
                 "max_tokens": 500, 
+                "response_format": {"type": "json_object"},
             } 
             for attempt in range(5): 
                 try: 
@@ -2727,30 +3452,26 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             if not keywords: 
                 self.log("   [!] No keywords found in AI response — metadata skipped.") 
                 return False
-            with pyexiv2.Image(str(image_path)) as img: 
-                img.modify_exif( 
-                    { 
-                        "Exif.Image.XPTitle": title,
-                        "Exif.Image.XPComment": description,
-                        "Exif.Image.XPKeywords": ", ".join(keywords),
-                    } 
-                ) 
-                img.modify_iptc( 
-                    { 
-                        "Iptc.Application2.ObjectName": title[:64],
-                        "Iptc.Application2.Caption": description,
-                        "Iptc.Application2.Keywords": keywords,
-                    } 
-                ) 
-                img.modify_xmp( 
-                    { 
-                        "Xmp.dc.title": title,
-                        "Xmp.dc.description": description,
-                        "Xmp.dc.subject": keywords,
-                    } 
-                ) 
-                self.log("   [OK] Metadata written via exiv2.") 
-                return True
+            write_embedded_metadata(
+                image_path,
+                exif_data={
+                    "Exif.Image.XPTitle": title,
+                    "Exif.Image.XPComment": description,
+                    "Exif.Image.XPKeywords": ", ".join(keywords),
+                },
+                iptc_data={
+                    "Iptc.Application2.ObjectName": title[:64],
+                    "Iptc.Application2.Caption": description,
+                    "Iptc.Application2.Keywords": keywords,
+                },
+                xmp_data={
+                    "Xmp.dc.title": title,
+                    "Xmp.dc.description": description,
+                    "Xmp.dc.subject": keywords,
+                },
+            )
+            self.log("   [OK] Metadata written via exiv2.")
+            return True
         except Exception as ex: 
             self.log(f"   [!] exiv2 subsystem error: {ex}") 
             return False
@@ -2779,7 +3500,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
     def start_photo_trends_thread(self): 
         if self.processing: 
             return 
-        if not self.api_key.get(): 
+        provider = self.ai_provider.get()
+        api_key = self._provider_key(provider)
+        if not api_key: 
             messagebox.showerror( 
                 "Error", "Missing API key in SETTINGS section." 
             ) 
@@ -2798,7 +3521,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.run_on_ui(_clear_table) 
  
         options = {
-            "api_key": self.api_key.get(),
+            "api_key": api_key,
             "model": self.model_name.get(),
             "custom_model": self.custom_model_name.get().strip(),
             "provider": self.ai_provider.get(),
@@ -2996,3 +3719,4 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 if __name__ == "__main__": 
     app = FinalStockAIEnhancerApp() 
     app.mainloop()
+

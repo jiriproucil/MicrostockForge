@@ -1,0 +1,285 @@
+"""Online and offline AI backends used by MicrostockForge 2.1."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import time
+from pathlib import Path
+
+from PIL import Image
+
+
+OFFLINE_METADATA_MODELS = {
+    "Qwen3-VL 2B (recommended)": "Qwen/Qwen3-VL-2B-Instruct",
+    "Qwen3-VL 2B Thinking (careful / slower)": "Qwen/Qwen3-VL-2B-Thinking",
+    "Qwen3-VL 4B (quality)": "Qwen/Qwen3-VL-4B-Instruct",
+    "Qwen3-VL 4B Thinking (quality / slower)": "Qwen/Qwen3-VL-4B-Thinking",
+    "Qwen3-VL 8B (best quality / high RAM)": "Qwen/Qwen3-VL-8B-Instruct",
+    "Qwen3-VL 8B Thinking (best / very high RAM)": "Qwen/Qwen3-VL-8B-Thinking",
+}
+
+ONLINE_METADATA_MODELS = {
+    "Google Gemini": {
+        "Gemini 3.5 Flash-Lite (fast / economical)": "gemini-3.5-flash-lite",
+        "Gemini 3.5 Flash (balanced)": "gemini-3.5-flash",
+        "Gemini 3.6 Flash (best detail)": "gemini-3.6-flash",
+    },
+    "OpenAI": {
+        "GPT-4o mini (fast / economical)": "gpt-4o-mini",
+        "GPT-4o (quality)": "gpt-4o",
+    },
+}
+
+DEFAULT_ONLINE_METADATA_MODEL = next(iter(ONLINE_METADATA_MODELS["Google Gemini"].values()))
+
+ONLINE_IMAGE_MODELS = {
+    "Stability AI": {
+        "Stable Image Core": "stable-image-core",
+        "Stable Image Ultra": "stable-image-ultra",
+    },
+    "OpenAI": {
+        "GPT Image 2.5 Flare (fast)": "gpt-image-2.5-flare",
+        "GPT Image 2.5 Sunburst (quality)": "gpt-image-2.5-sunburst",
+        "GPT Image 2": "gpt-image-2",
+    },
+    "Google Gemini": {
+        "Gemini 3.1 Flash Image": "gemini-3.1-flash-image",
+        "Gemini 3 Pro Image": "gemini-3-pro-image",
+        "Gemini 3.1 Flash Lite Image": "gemini-3.1-flash-lite-image",
+    },
+}
+
+OFFLINE_IMAGE_MODELS = {
+    "SDXL Base 1.0 (quality)": "stabilityai/stable-diffusion-xl-base-1.0",
+    "SDXL Turbo (fast)": "stabilityai/sdxl-turbo",
+    "FLUX.1 Schnell 4-bit (RTX 4060 / commercial)": "flux-bnb4://black-forest-labs/FLUX.1-schnell",
+    "FLUX.1 Schnell Standard (high RAM / commercial)": "black-forest-labs/FLUX.1-schnell",
+    "Stable Diffusion 1.5 (low VRAM)": "stable-diffusion-v1-5/stable-diffusion-v1-5",
+    "Realistic Vision 5.1 (photorealistic)": "SG161222/Realistic_Vision_V5.1_noVAE",
+    "DreamShaper 7 (creative)": "Lykon/dreamshaper-7",
+}
+
+ONLINE_UPSCALE_MODELS = {
+    "Stable Fast Upscale": "fast",
+    "Stable Conservative Upscale": "conservative",
+    "Stable Creative Upscale": "creative",
+}
+
+
+def _resolve(mapping: dict[str, str], value: str) -> str:
+    return mapping.get(value, value)
+
+
+class OfflineMetadataGenerator:
+    """Generate stock metadata with a local vision-language model."""
+
+    def __init__(self, logger=None):
+        self.logger = logger or (lambda _message: None)
+        self._model = None
+        self._processor = None
+        self._model_key = None
+        self._device = "cpu"
+
+    def _load(self, model_choice: str, device_choice: str = "Auto"):
+        model_id = _resolve(OFFLINE_METADATA_MODELS, model_choice)
+        key = (model_id, device_choice)
+        if self._model is not None and self._model_key == key:
+            return
+        try:
+            import torch
+            from transformers import AutoProcessor
+            try:
+                from transformers import AutoModelForMultimodalLM as AutoVisionModel
+            except ImportError:  # compatibility with slightly older Transformers builds
+                from transformers import AutoModelForImageTextToText as AutoVisionModel
+        except ImportError as exc:
+            raise RuntimeError(
+                "Offline metadata requires transformers and accelerate from requirements.txt."
+            ) from exc
+
+        requested = (device_choice or "Auto").lower()
+        if requested.startswith("cuda") or (requested == "auto" and torch.cuda.is_available()):
+            device = "cuda"
+            dtype = torch.float16
+        elif requested.startswith("mps") or (
+            requested == "auto"
+            and hasattr(torch.backends, "mps")
+            and torch.backends.mps.is_available()
+        ):
+            device = "mps"
+            dtype = torch.float16
+        else:
+            device = "cpu"
+            dtype = torch.float32
+
+        self.logger(f"Loading offline metadata model: {model_id}")
+        processor = AutoProcessor.from_pretrained(model_id, local_files_only=False)
+        kwargs = {"torch_dtype": dtype, "low_cpu_mem_usage": True}
+        if device == "cuda" and any(size in model_id for size in ("4B", "8B")):
+            kwargs["device_map"] = "auto"
+        model = AutoVisionModel.from_pretrained(model_id, **kwargs)
+        if "device_map" not in kwargs:
+            model.to(device)
+        model.eval()
+        self._model, self._processor = model, processor
+        self._model_key, self._device = key, device
+
+    def analyze(self, image_path: str | Path, model_choice: str, device_choice: str = "Auto") -> str:
+        self._load(model_choice, device_choice)
+        import torch
+
+        prompt = (
+            "Analyze this image for a professional microstock submission. Return only valid JSON "
+            'with exactly this schema: {"title":"max 70 characters",'
+            '"description":"max 250 characters","keywords":["up to 50 distinct English keywords"]}. '
+            "Do not use markdown. Do not identify private individuals or claim unsupported facts."
+        )
+        with Image.open(image_path) as source:
+            image = source.convert("RGB")
+        messages = [{"role": "user", "content": [
+            {"type": "image", "image": image},
+            {"type": "text", "text": prompt},
+        ]}]
+        text = self._processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = self._processor(text=[text], images=[image], return_tensors="pt")
+        target = next(self._model.parameters()).device
+        inputs = {name: value.to(target) for name, value in inputs.items()}
+        with torch.inference_mode():
+            output = self._model.generate(**inputs, max_new_tokens=700, do_sample=False)
+        prompt_length = inputs["input_ids"].shape[1]
+        generated = output[:, prompt_length:]
+        return self._processor.batch_decode(generated, skip_special_tokens=True)[0].strip()
+
+
+def generate_online_image(
+    *, provider: str, model_choice: str, api_key: str, prompt: str,
+    aspect_ratio: str = "1:1", output_size: str = "1K", timeout: int = 180,
+) -> Image.Image:
+    """Generate one image through Stability, OpenAI, or Gemini REST APIs."""
+    if not api_key:
+        raise ValueError(f"Missing {provider} API key.")
+    import requests
+    model = _resolve(ONLINE_IMAGE_MODELS.get(provider, {}), model_choice)
+
+    if provider == "OpenAI":
+        size_map = {"1:1": "1024x1024", "16:9": "1536x1024", "3:2": "1536x1024", "9:16": "1024x1536", "2:3": "1024x1536"}
+        response = requests.post(
+            "https://api.openai.com/v1/images/generations",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"model": model, "prompt": prompt, "size": size_map.get(aspect_ratio, "1024x1024"), "output_format": "jpeg"},
+            timeout=timeout,
+        )
+        _raise_api_error(response, "OpenAI")
+        raw = base64.b64decode(response.json()["data"][0]["b64_json"])
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+
+    if provider == "Google Gemini":
+        response = requests.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "input": prompt,
+                "response_format": {"type": "image", "mime_type": "image/jpeg", "aspect_ratio": aspect_ratio, "image_size": output_size},
+            },
+            timeout=timeout,
+        )
+        _raise_api_error(response, "Gemini")
+        payload = response.json()
+        encoded = _find_base64_image(payload)
+        return Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+
+    endpoint = {
+        "stable-image-core": "core",
+        "stable-image-ultra": "ultra",
+    }.get(model, model)
+    response = requests.post(
+        f"https://api.stability.ai/v2beta/stable-image/generate/{endpoint}",
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "image/*"},
+        files={"none": ("", b"")},
+        data={"prompt": prompt, "aspect_ratio": aspect_ratio, "output_format": "jpeg"},
+        timeout=timeout,
+    )
+    _raise_api_error(response, "Stability AI")
+    return Image.open(io.BytesIO(response.content)).convert("RGB")
+
+
+def stability_upscale(
+    image: Image.Image, *, api_key: str, model_choice: str,
+    prompt: str = "Preserve the original image faithfully with natural fine detail.",
+    timeout: int = 360,
+) -> Image.Image:
+    """Upscale an image with Stability AI Fast, Conservative, or Creative."""
+    if not api_key:
+        raise ValueError("Missing Stability AI API key.")
+    import requests
+    mode = _resolve(ONLINE_UPSCALE_MODELS, model_choice)
+    source = io.BytesIO()
+    image.convert("RGB").save(source, "JPEG", quality=95)
+    source.seek(0)
+    headers = {"Authorization": f"Bearer {api_key}", "Accept": "image/*" if mode == "fast" else "application/json"}
+    data = {"output_format": "jpeg"}
+    if mode in {"conservative", "creative"}:
+        data["prompt"] = prompt
+    response = requests.post(
+        f"https://api.stability.ai/v2beta/stable-image/upscale/{mode}",
+        headers=headers,
+        files={"image": ("image.jpg", source.getvalue(), "image/jpeg")},
+        data=data,
+        timeout=timeout,
+    )
+    _raise_api_error(response, "Stability AI")
+    if mode == "fast":
+        return Image.open(io.BytesIO(response.content)).convert("RGB")
+
+    generation_id = response.json().get("id")
+    if not generation_id:
+        raise RuntimeError("Stability AI did not return a generation ID.")
+    result_url = f"https://api.stability.ai/v2beta/results/{generation_id}"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = requests.get(
+            result_url,
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "image/*"},
+            timeout=60,
+        )
+        if result.status_code == 202:
+            time.sleep(5)
+            continue
+        _raise_api_error(result, "Stability AI")
+        return Image.open(io.BytesIO(result.content)).convert("RGB")
+    raise TimeoutError("Stability AI upscale timed out.")
+
+
+def _raise_api_error(response, provider: str):
+    if response.status_code >= 400:
+        detail = response.text[:500]
+        raise RuntimeError(f"{provider} API error {response.status_code}: {detail}")
+
+
+def _find_base64_image(payload) -> str:
+    """Find an image payload across compatible Gemini response shapes."""
+    if isinstance(payload, dict):
+        for key in ("data", "bytesBase64Encoded", "b64_json"):
+            value = payload.get(key)
+            if isinstance(value, str) and len(value) > 100:
+                return value
+        inline = payload.get("inlineData") or payload.get("inline_data")
+        if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+            return inline["data"]
+        for value in payload.values():
+            try:
+                return _find_base64_image(value)
+            except ValueError:
+                pass
+    elif isinstance(payload, list):
+        for value in payload:
+            try:
+                return _find_base64_image(value)
+            except ValueError:
+                pass
+    raise ValueError("The API response did not contain an image.")

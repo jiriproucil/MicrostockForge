@@ -1,0 +1,33 @@
+name: Linux runtime check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "v2.1"]
+    paths: ["Start.sh", "install_dependencies.py", "requirements.txt", "app.py", "ai_backends.py", "offline_image_generator.py", "microstock_utils.py", "tests/**", ".github/workflows/linux.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-runtime:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install desktop prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk libgl1 libglib2.0-0 xvfb xauth
+      - name: Check launcher and install actual dependencies
+        run: |
+          bash -n Start.sh
+          python -m venv venv
+          venv/bin/python install_dependencies.py
+      - name: Test helpers and open actual GUI on Linux CPU
+        run: |
+          venv/bin/python -m unittest discover -s tests -v
+          xvfb-run -a venv/bin/python -c 'from app import FinalStockAIEnhancerApp; app = FinalStockAIEnhancerApp(); app.update(); app.destroy()'

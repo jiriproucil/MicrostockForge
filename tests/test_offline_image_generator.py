@@ -2,9 +2,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from PIL import Image
+
 from offline_image_generator import (
+    OfflineImageGenerator,
     choose_device,
+    is_flux_model,
     prompt_slug,
+    recommended_dimensions,
+    split_model_profile,
     unique_output_path,
     validate_dimensions,
 )
@@ -28,6 +34,72 @@ class OfflineImageGeneratorHelpersTests(unittest.TestCase):
             validate_dimensions(1000, 777)
         with self.assertRaises(ValueError):
             validate_dimensions(4096, 4096)
+
+    def test_bundled_models_use_safe_native_dimensions(self):
+        self.assertEqual(recommended_dimensions("stabilityai/stable-diffusion-xl-base-1.0"), (1024, 1024))
+        self.assertEqual(recommended_dimensions("stabilityai/sdxl-turbo"), (512, 512))
+        self.assertEqual(recommended_dimensions("SG161222/Realistic_Vision_V5.1_noVAE"), (512, 512))
+        self.assertEqual(recommended_dimensions("Lykon/dreamshaper-7"), (512, 512))
+        self.assertEqual(
+            recommended_dimensions("flux-bnb4://black-forest-labs/FLUX.1-schnell"),
+            (1024, 1024),
+        )
+
+    def test_flux_low_vram_profile_resolves_to_official_model(self):
+        source, use_4bit = split_model_profile(
+            "flux-bnb4://black-forest-labs/FLUX.1-schnell"
+        )
+        self.assertEqual(source, "black-forest-labs/FLUX.1-schnell")
+        self.assertTrue(use_4bit)
+        self.assertTrue(is_flux_model(source))
+
+    def test_flux_generation_forces_schnell_sampling_settings(self):
+        captured = {}
+
+        class FakeGenerator:
+            def __init__(self, device=None):
+                self.device = device
+
+            def manual_seed(self, seed):
+                self.seed = seed
+                return self
+
+        class FakeTorch:
+            Generator = FakeGenerator
+
+            @staticmethod
+            def seed():
+                return 123
+
+        class FakePipeline:
+            def __call__(self, **kwargs):
+                captured.update(kwargs)
+                return type("Result", (), {"images": [Image.new("RGB", (16, 16), "blue")]})()
+
+        generator = OfflineImageGenerator()
+        generator.resolve_device = lambda _requested: "cuda"
+        generator.device_description = lambda _requested: "test CUDA"
+
+        def load_pipeline(_source, _device, _offline_only):
+            generator._torch = FakeTorch
+            return FakePipeline()
+
+        generator._load_pipeline = load_pipeline
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generator.generate(
+                prompt="test flux image",
+                negative_prompt="must be ignored by schnell",
+                model_source="flux-bnb4://black-forest-labs/FLUX.1-schnell",
+                output_dir=directory,
+                device="cuda",
+                steps=30,
+                guidance_scale=7.0,
+            )
+        self.assertEqual(len(paths), 1)
+        self.assertEqual(captured["num_inference_steps"], 4)
+        self.assertEqual(captured["guidance_scale"], 0.0)
+        self.assertEqual(captured["max_sequence_length"], 256)
+        self.assertNotIn("negative_prompt", captured)
 
     def test_output_names_are_portable_and_never_overwrite(self):
         self.assertEqual(prompt_slug("  Red fox, winter!  "), "red_fox_winter")
