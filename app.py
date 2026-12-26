@@ -20,6 +20,7 @@ import base64
 import requests 
 import io 
 import re 
+import shutil
 import threading 
 import json 
 import sys 
@@ -37,6 +38,7 @@ from basicsr.archs.rrdbnet_arch import RRDBNet
 from basicsr.archs.srvgg_arch import SRVGGNetCompact 
 from gfpgan import GFPGANer 
 from queue import Empty, Queue 
+from microstock_utils import parse_metadata_response, safe_output_path
  
 try:
     import rawpy
@@ -68,7 +70,7 @@ ACCENT_BLUE_HOVER = "#2563eb"
 SIDEBAR_BG = ("#f1f5f9", "#0f172a")
 CARD_BG = ("#ffffff", "#1e293b")
 CARD_BORDER = ("#e2e8f0", "#334155")
-APP_VERSION = "0.9 Beta" 
+APP_VERSION = "1" 
 APP_AUTHOR = "jiriproucil <j.proucil@gmail.com>"
 
 TRANSLATIONS = {
@@ -127,19 +129,19 @@ TRANSLATIONS = {
         "card_app_settings_title": "App Settings",
         "lbl_language": "INTERFACE LANGUAGE",
         
-        "trends_title": "Market Trends",
-        "card_scanner_controls_title": "Scanner Controls",
-        "btn_scan_market": "SCAN MARKET",
-        "btn_export_trends": "EXPORT TO TEXT FILE",
-        "card_trends_data_title": "Trending Keywords Data",
+        "trends_title": "AI Market Ideas",
+        "card_scanner_controls_title": "Idea Generator",
+        "btn_scan_market": "GENERATE IDEAS",
+        "btn_export_trends": "EXPORT IDEAS TO TEXT FILE",
+        "card_trends_data_title": "Suggested Commercial Topics",
         "tree_col_platform": "Stock Agency",
         "tree_col_phrase": "Keyword / Phrase (What to shoot)",
-        "trends_empty_hint": "No trend data yet - click SCAN MARKET to fetch keywords.",
+        "trends_empty_hint": "No ideas yet — click GENERATE IDEAS. Suggestions are AI-generated, not verified live search data.",
         
         "status_upscale": "Upscale mode",
         "status_metadata": "Metadata mode",
         "status_complete": "Complete mode",
-        "status_trends": "Trends scanner",
+        "status_trends": "AI market ideas",
         "status_settings": "Settings",
         "status_about": "About",
         
@@ -150,7 +152,7 @@ TRANSLATIONS = {
         "msg_trends_success": "Success",
         "msg_trends_saved": "Keywords successfully saved to:\n",
         "msg_trends_error_save": "Failed to save keywords: ",
-        "msg_trends_start": "Starting keyword analysis on Shutterstock...",
+        "msg_trends_start": "Generating commercial microstock ideas...",
         "msg_trends_done": "Done",
         "msg_trends_api_error": "API Key is required to summarize trends.",
         "msg_trends_empty": "No items found to analyze.",
@@ -297,19 +299,19 @@ TRANSLATIONS = {
         "card_app_settings_title": "Nastavení aplikace",
         "lbl_language": "JAZYK ROZHRANÍ",
         
-        "trends_title": "Trendy na trhu",
-        "card_scanner_controls_title": "Ovládání skeneru",
-        "btn_scan_market": "SKENOVAT TRH",
-        "btn_export_trends": "EXPORT DO TEXTOVÉHO SOUBORU",
-        "card_trends_data_title": "Data populárních klíčových slov",
+        "trends_title": "Nápady AI pro fotobanky",
+        "card_scanner_controls_title": "Generátor nápadů",
+        "btn_scan_market": "VYGENEROVAT NÁPADY",
+        "btn_export_trends": "EXPORTOVAT NÁPADY DO TEXTU",
+        "card_trends_data_title": "Navržená komerční témata",
         "tree_col_platform": "Fotobanka",
         "tree_col_phrase": "Klíčové slovo / Téma (Co fotit)",
-        "trends_empty_hint": "Dosud žádná data o trendech - klikněte na SKENOVAT TRH pro načtení.",
+        "trends_empty_hint": "Zatím žádné nápady — klikněte na VYGENEROVAT NÁPADY. Jde o návrhy AI, ne ověřená živá data vyhledávání.",
         
         "status_upscale": "Režim zvětšení",
         "status_metadata": "Režim metadat",
         "status_complete": "Kompletní režim",
-        "status_trends": "Skener trendů",
+        "status_trends": "Nápady AI pro fotobanky",
         "status_settings": "Nastavení",
         "status_about": "O programu",
         
@@ -320,7 +322,7 @@ TRANSLATIONS = {
         "msg_trends_success": "Úspěch",
         "msg_trends_saved": "Klíčová slova byla úspěšně uložena do:\n",
         "msg_trends_error_save": "Nepodařilo se uložit klíčová slova: ",
-        "msg_trends_start": "Spouštím analýzu klíčových slov na Shutterstock...",
+        "msg_trends_start": "Generuji komerční nápady pro fotobanky...",
         "msg_trends_done": "Hotovo",
         "msg_trends_api_error": "Pro shrnutí trendů je vyžadován API klíč.",
         "msg_trends_empty": "Nebyly nalezeny žádné položky k analýze.",
@@ -565,6 +567,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
         self.language = ctk.StringVar(value="English")
         self.load_config() 
+        self._language_cache = self.language.get()
  
         self.grid_columnconfigure(0, weight=0)
         self.grid_columnconfigure(1, weight=1) 
@@ -1586,10 +1589,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 self.log(f"   {cleaned}") 
 
     def t(self, key):
-        lang = self.language.get()
+        lang = getattr(self, "_language_cache", "English")
         return TRANSLATIONS.get(lang, TRANSLATIONS["English"]).get(key, key)
 
     def on_language_change(self, *args):
+        self._language_cache = self.language.get()
         self.save_config()
         self.update_ui_language()
 
@@ -1811,28 +1815,46 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.run_on_ui(lambda: self.start_btn.configure( 
             state="disabled", text=self.t("btn_working"), fg_color="gray" 
         )) 
-        threading.Thread(target=self.process_worker, daemon=True).start() 
+        options = {
+            "mode": self.current_mode,
+            "folder": self.selected_folder.get(),
+            "language": self.language.get(),
+            "provider": self.ai_provider.get(),
+            "api_key": self.api_key.get(),
+            "model": self.model_name.get(),
+            "custom_model": self.custom_model_name.get().strip(),
+            "compute_engine": self.compute_engine.get(),
+            "upscale_model": self.upscale_model.get(),
+            "upscale_multiplier": self.upscale_multiplier.get(),
+            "tile_size": self.tile_size.get(),
+            "face_fix_weight": self.face_fix_weight.get(),
+            "limit_file_size": self.limit_file_size.get(),
+        }
+        threading.Thread(target=self.process_worker, args=(options,), daemon=True).start() 
  
-    def process_worker(self): 
-        mode = self.current_mode 
-        folder = self.selected_folder.get() 
+    def process_worker(self, options): 
+        mode = options["mode"]
+        folder = options["folder"]
+        language = options["language"]
+        provider = options["provider"]
+        api_key = options["api_key"]
  
-        final_model = self.model_name.get() 
+        final_model = options["model"]
         if final_model in ["Custom model...", "Vlastní model..."]: 
-            final_model = self.custom_model_name.get().strip() 
+            final_model = options["custom_model"]
             if not final_model: 
                 self.log(f"[!] {self.t('msg_error_custom_model')}") 
                 self.reset_ui() 
                 return 
  
         self.log( 
-            f">> {'Active profile' if self.language.get() == 'English' else 'Aktivní profil'}: "
-            f"[{self.ai_provider.get()}] -> {'Module' if self.language.get() == 'English' else 'Model'} [{final_model}]" 
+            f">> {'Active profile' if language == 'English' else 'Aktivní profil'}: "
+            f"[{provider}] -> {'Module' if language == 'English' else 'Model'} [{final_model}]" 
         ) 
  
         upsampler, face_enhancer = (None, None) 
         if mode in ["1", "3"]: 
-            selected_engine = self.compute_engine.get() 
+            selected_engine = options["compute_engine"]
             target_device = "cpu" 
             use_half = False 
  
@@ -1876,7 +1898,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
             self.log(f">> Starting AI engines on unit: {target_device}...") 
             try: 
-                selected_model = self.upscale_model.get() 
+                selected_model = options["upscale_model"]
                 current_scale = 4
                  
                 if selected_model == "RealESRGAN_x2plus":
@@ -1938,7 +1960,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     ) 
                     upscale_model_path = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth" 
  
-                selected_tile = self.tile_size.get() 
+                selected_tile = options["tile_size"]
                 if "128" in selected_tile: 
                     tile_val = 128 
                 elif "512" in selected_tile: 
@@ -1970,7 +1992,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 return 
  
         try: 
-            multiplier_val = float(self.upscale_multiplier.get().replace("x", "")) 
+            multiplier_val = float(options["upscale_multiplier"].replace("x", "")) 
         except ValueError: 
             multiplier_val = 2.0 
  
@@ -1978,11 +2000,13 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         total_files = len(files) 
         self.total_files = total_files
         if total_files == 0: 
-            self.log("[!] " + ("No supported image files found in the selected folder." if self.language.get() == "English" else "Ve vybrané složce nebyly nalezeny žádné podporované soubory obrázků.")) 
+            self.log("[!] " + ("No supported image files found in the selected folder." if language == "English" else "Ve vybrané složce nebyly nalezeny žádné podporované soubory obrázků.")) 
             self.reset_ui() 
             return 
  
         self.log(self.t("log_found_images").format(total_files)) 
+        succeeded = 0
+        failed = 0
         for i, f_path in enumerate(files): 
             try:
                 self.current_base_progress = i / total_files 
@@ -1990,33 +2014,43 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 self.set_progress(self.current_base_progress) 
  
                 current_file = self.gui_process_image_ai( 
-                    f_path, mode in ["1", "3"], upsampler, face_enhancer, multiplier_val 
+                    f_path,
+                    mode in ["1", "3"],
+                    upsampler,
+                    face_enhancer,
+                    multiplier_val,
+                    options["face_fix_weight"],
+                    options["limit_file_size"],
                 ) 
  
                 if mode in ["2", "3"]: 
-                    self.log(self.t("log_gen_tags").format(self.ai_provider.get())) 
+                    self.log(self.t("log_gen_tags").format(provider)) 
                     raw_ai = self.gui_analyze_image_core( 
                         current_file, 
-                        self.ai_provider.get(), 
-                        self.api_key.get(), 
+                        provider,
+                        api_key,
                         final_model, 
                     ) 
                     if raw_ai: 
-                        self.gui_write_metadata(current_file, raw_ai) 
+                        if not self.gui_write_metadata(current_file, raw_ai):
+                            raise RuntimeError("Generated metadata could not be written")
                     else: 
-                        self.log(self.t("log_tags_invalid")) 
+                        raise RuntimeError(self.t("log_tags_invalid"))
+                succeeded += 1
             except Exception as loop_ex:
+                failed += 1
                 self.log(f"[!] Error processing file {f_path.name}: {loop_ex}")
-                torch.cuda.empty_cache()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
  
         self.set_progress(1) 
-        self.log( 
-            "\n" 
-            + "=" * 40 
-            + "\n[COMPLETED] All files successfully processed!\n" 
-            + "=" * 40 
-        ) 
-        self.reset_ui(success=True) 
+        summary = (
+            f"Completed: {succeeded} successful, {failed} failed."
+            if language == "English"
+            else f"Dokončeno: {succeeded} úspěšně, {failed} se nezdařilo."
+        )
+        self.log("\n" + "=" * 40 + f"\n{summary}\n" + "=" * 40)
+        self.reset_ui(success=(failed == 0)) 
         
     def load_image_path(self, file_path):
         suffix = Path(file_path).suffix.lower()
@@ -2029,136 +2063,144 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         else:
             return Image.open(file_path)
 
-    def gui_process_image_ai(self, file_path, use_upscale, upsampler, face_enhancer, upscale_multiplier=2.0): 
-        name_stem = re.sub( 
-            r"[^a-zA-Z0-9._-]", "_", os.path.splitext(file_path.name)[0] 
-        ).strip("_") 
-        
-        # Save output JPG to a subfolder named "JPG" to separate it from RAW/HEIF/TIFF originals
-        jpg_dir = file_path.parent / "JPG"
-        jpg_dir.mkdir(exist_ok=True)
-        new_jpg_path = jpg_dir / f"{name_stem}.jpg"
-        
-        e, i, x = None, None, None 
-        try: 
-            with pyexiv2.Image(str(file_path)) as src: 
-                e, i, x = src.read_exif(), src.read_iptc(), src.read_xmp() 
-        except (OSError, RuntimeError):
-            pass
+    def gui_process_image_ai(
+        self,
+        file_path,
+        use_upscale,
+        upsampler,
+        face_enhancer,
+        upscale_multiplier=2.0,
+        face_fix_weight=0.97,
+        limit_file_size=True,
+    ):
+        """Create a new JPG safely. The source image is never modified or deleted."""
+        new_jpg_path = safe_output_path(file_path)
+        temp_jpg_path = new_jpg_path.with_name(f".{new_jpg_path.stem}.tmp.jpg")
+
+        exif_data, iptc_data, xmp_data = None, None, None
+        try:
+            with pyexiv2.Image(str(file_path)) as src:
+                exif_data = src.read_exif()
+                iptc_data = src.read_iptc()
+                xmp_data = src.read_xmp()
+        except (OSError, RuntimeError) as metadata_error:
+            self.log(f"   [!] Original metadata could not be read: {metadata_error}")
 
         try:
-            with self.load_image_path(file_path) as img:
-                img_rgb = img.convert("RGB") 
-                if use_upscale: 
-                    current_weight = self.face_fix_weight.get() 
-                    self.log( 
-                        f"   [Fidelity {int(current_weight*100)}%] Upscaling resolution ({upscale_multiplier}x) and fixing faces..." 
-                    ) 
-                    
-                    # 1. Run upscaling with error handling for CUDA Out of Memory
-                    try:
-                        output, _ = upsampler.enhance(np.array(img_rgb), outscale=upscale_multiplier) 
-                    except Exception as upscale_err:
-                        if "out of memory" in str(upscale_err).lower():
-                            torch.cuda.empty_cache()
-                            self.log("   [!] CUDA Out of Memory during Upscaling. Re-raising to handle gracefully.")
-                        raise upscale_err
-
-                    # 2. Run face restoration with fallback to CPU if CUDA runs out of memory
-                    if face_enhancer is not None:
+            # Metadata-only mode preserves JPEG pixels exactly instead of recompressing them.
+            if not use_upscale and file_path.suffix.lower() in {".jpg", ".jpeg"}:
+                shutil.copy2(file_path, temp_jpg_path)
+            else:
+                with self.load_image_path(file_path) as img:
+                    img_rgb = img.convert("RGB")
+                    if use_upscale:
+                        self.log(
+                            f"   [Fidelity {int(face_fix_weight * 100)}%] "
+                            f"Upscaling resolution ({upscale_multiplier}x) and fixing faces..."
+                        )
+                        # Real-ESRGAN and GFPGAN use OpenCV BGR arrays.
+                        input_bgr = np.array(img_rgb)[:, :, ::-1]
                         try:
-                            _, _, output = face_enhancer.enhance( 
-                                output, 
-                                has_aligned=False, 
-                                only_center_face=False, 
-                                paste_back=True, 
-                                weight=current_weight, 
-                            ) 
-                        except Exception as face_err:
-                            torch.cuda.empty_cache()
-                            if "out of memory" in str(face_err).lower():
-                                self.log("   [!] CUDA Out of Memory during Face Fix. Retrying Face Fix on CPU...")
-                                try:
-                                    cpu_face_enhancer = GFPGANer( 
-                                        model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth", 
-                                        upscale=1, 
-                                        arch="clean", 
-                                        channel_multiplier=2, 
-                                        device="cpu", 
-                                    ) 
-                                    _, _, output = cpu_face_enhancer.enhance( 
-                                        output, 
-                                        has_aligned=False, 
-                                        only_center_face=False, 
-                                        paste_back=True, 
-                                        weight=current_weight, 
-                                    ) 
-                                    self.log("   [OK] Face Fix successfully completed on CPU.")
-                                except Exception as cpu_ex:
-                                    self.log(f"   [!] CPU Face Fix failed: {cpu_ex}. Saving upscaled image without Face Fix.")
-                            else:
-                                self.log(f"   [!] Face Fix failed: {face_err}. Saving upscaled image without Face Fix.")
-                    
-                    img_final = Image.fromarray(output) 
-                else: 
-                    img_final = img_rgb 
-            
-                img_final.save(new_jpg_path, "JPEG", quality=100, subsampling=0) 
-                
-                # Check for 46MB limit if checked
-                if self.limit_file_size.get() and os.path.exists(new_jpg_path):
-                    max_size_bytes = 46 * 1024 * 1024
-                    file_size = os.path.getsize(new_jpg_path)
-                    if file_size > max_size_bytes:
-                        self.log(f"   [!] File size ({file_size / (1024*1024):.2f} MB) exceeds 46MB limit. Starting quality optimization...")
-                        
-                        optimized = False
-                        # Step 1: Iteratively reduce quality from 99% to 80% while keeping subsampling=0 (maximum color details)
-                        for q in range(99, 79, -1):
-                            img_final.save(new_jpg_path, "JPEG", quality=q, subsampling=0)
-                            new_size = os.path.getsize(new_jpg_path)
-                            if new_size <= max_size_bytes:
-                                self.log(f"   [OK] Optimized to quality {q}% (new size: {new_size / (1024*1024):.2f} MB)")
-                                optimized = True
-                                break
-                        
-                        # Step 2: If still too large, try standard chroma subsampling
-                        if not optimized:
-                            self.log("   [!] Still exceeds 46MB with subsampling=0. Enabling chroma subsampling...")
-                            for q in range(95, 79, -1):
-                                img_final.save(new_jpg_path, "JPEG", quality=q)
-                                new_size = os.path.getsize(new_jpg_path)
-                                if new_size <= max_size_bytes:
-                                    self.log(f"   [OK] Optimized to quality {q}% with chroma subsampling (new size: {new_size / (1024*1024):.2f} MB)")
-                                    optimized = True
-                                    break
-                                    
-                        if not optimized:
-                            self.log("   [!] Could not compress below 46MB with quality >= 80%. Saving at quality 80%.") 
-        except Exception as load_ex:
-            self.log(f"   [!] Failed to load or process image file: {load_ex}")
-            raise load_ex
- 
-        try: 
-            with pyexiv2.Image(str(new_jpg_path)) as dst: 
-                if e: 
-                    dst.modify_exif(e) 
-                if i: 
-                    dst.modify_iptc(i) 
-                if x: 
-                    dst.modify_xmp(x) 
-        except (OSError, RuntimeError):
-            pass
+                            output_bgr, _ = upsampler.enhance(
+                                input_bgr, outscale=upscale_multiplier
+                            )
+                        except Exception as upscale_error:
+                            if "out of memory" in str(upscale_error).lower():
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                                self.log("   [!] Out of memory during upscaling.")
+                            raise
 
-        # Only preserve RAW, HEIF, and TIFF files.
-        # Delete original JPG, JPEG, WebP, PNG, and BMP files if successfully converted/written to a different JPG path.
-        to_delete_exts = [".jpg", ".jpeg", ".png", ".webp", ".bmp"]
-        if file_path.suffix.lower() in to_delete_exts and file_path != new_jpg_path: 
+                        if face_enhancer is not None:
+                            try:
+                                _, _, output_bgr = face_enhancer.enhance(
+                                    output_bgr,
+                                    has_aligned=False,
+                                    only_center_face=False,
+                                    paste_back=True,
+                                    weight=face_fix_weight,
+                                )
+                            except Exception as face_error:
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                                if "out of memory" in str(face_error).lower():
+                                    self.log("   [!] Face Fix ran out of memory. Retrying on CPU...")
+                                    try:
+                                        cpu_face_enhancer = GFPGANer(
+                                            model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
+                                            upscale=1,
+                                            arch="clean",
+                                            channel_multiplier=2,
+                                            device="cpu",
+                                        )
+                                        _, _, output_bgr = cpu_face_enhancer.enhance(
+                                            output_bgr,
+                                            has_aligned=False,
+                                            only_center_face=False,
+                                            paste_back=True,
+                                            weight=face_fix_weight,
+                                        )
+                                        self.log("   [OK] Face Fix successfully completed on CPU.")
+                                    except Exception as cpu_error:
+                                        self.log(
+                                            f"   [!] CPU Face Fix failed: {cpu_error}. "
+                                            "Saving the upscaled image without Face Fix."
+                                        )
+                                else:
+                                    self.log(
+                                        f"   [!] Face Fix failed: {face_error}. "
+                                        "Saving the upscaled image without Face Fix."
+                                    )
+
+                        img_final = Image.fromarray(output_bgr[:, :, ::-1])
+                    else:
+                        img_final = img_rgb
+
+                    img_final.save(temp_jpg_path, "JPEG", quality=100, subsampling=0)
+
+            if limit_file_size and temp_jpg_path.stat().st_size > 46 * 1024 * 1024:
+                max_size_bytes = 46 * 1024 * 1024
+                self.log("   [!] Output exceeds 46 MB. Optimizing JPEG quality...")
+                with Image.open(temp_jpg_path) as oversized:
+                    compression_source = oversized.convert("RGB").copy()
+                optimized = False
+                for quality in range(99, 79, -1):
+                    compression_source.save(
+                        temp_jpg_path, "JPEG", quality=quality, subsampling=0
+                    )
+                    if temp_jpg_path.stat().st_size <= max_size_bytes:
+                        optimized = True
+                        break
+                if not optimized:
+                    for quality in range(95, 79, -1):
+                        compression_source.save(temp_jpg_path, "JPEG", quality=quality)
+                        if temp_jpg_path.stat().st_size <= max_size_bytes:
+                            optimized = True
+                            break
+                if not optimized:
+                    self.log("   [!] Output remains above 46 MB at quality 80.")
+
             try:
-                os.remove(file_path)
+                with pyexiv2.Image(str(temp_jpg_path)) as dst:
+                    if exif_data:
+                        dst.modify_exif(exif_data)
+                    if iptc_data:
+                        dst.modify_iptc(iptc_data)
+                    if xmp_data:
+                        dst.modify_xmp(xmp_data)
+            except (OSError, RuntimeError) as metadata_error:
+                self.log(f"   [!] Original metadata could not be copied: {metadata_error}")
+
+            os.replace(temp_jpg_path, new_jpg_path)
+            self.log(f"   [OK] Saved safely to: {new_jpg_path}")
+            return new_jpg_path
+        except Exception as load_error:
+            try:
+                temp_jpg_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        return new_jpg_path 
+            self.log(f"   [!] Failed to load or process image file: {load_error}")
+            raise
  
     def gui_analyze_image_core(self, image_path, provider, api_key, model): 
         try: 
@@ -2176,7 +2218,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
         prompt = ( 
             "Analyze this image as an expert stock contributor. Use professional English. " 
-            "Format: Title: [max 70 chars] Description: [max 250 chars] Keywords: [50 keywords]" 
+            "Return only one valid JSON object with this exact structure: "
+            '{"title":"max 70 characters","description":"max 250 characters",'
+            '"keywords":["up to 50 distinct keywords"]}. '
+            "Do not use markdown or add explanatory text."
         ) 
  
         if provider == "Google Gemini": 
@@ -2280,46 +2325,39 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     time.sleep(5) 
         return None 
 
-    def _parse_metadata_field(self, label, raw_data, default=""): 
-        match = re.search(rf"{label}:\s*(.*?)(?=\n[A-Za-z]+:|\Z)", raw_data, re.I | re.S) 
-        return match.group(1).strip() if match else default 
- 
     def gui_write_metadata(self, image_path, raw_data): 
         try: 
-            t = self._parse_metadata_field("Title", raw_data, "Untitled")[:70] 
-            d = self._parse_metadata_field("Description", raw_data, "")[:250] 
-            keywords_raw = self._parse_metadata_field("Keywords", raw_data, "")
-            k = re.split(r"[,;\n]+", keywords_raw)
-            k = [kw.strip() for kw in k if kw.strip()] 
-            if not k: 
+            title, description, keywords = parse_metadata_response(raw_data)
+            if not keywords: 
                 self.log("   [!] No keywords found in AI response — metadata skipped.") 
-                return 
+                return False
             with pyexiv2.Image(str(image_path)) as img: 
-                keyword_list = [kw.strip() for kw in k][:50] 
                 img.modify_exif( 
                     { 
-                        "Exif.Image.XPTitle": t, 
-                        "Exif.Image.XPComment": d, 
-                        "Exif.Image.XPKeywords": ", ".join(keyword_list), 
+                        "Exif.Image.XPTitle": title,
+                        "Exif.Image.XPComment": description,
+                        "Exif.Image.XPKeywords": ", ".join(keywords),
                     } 
                 ) 
                 img.modify_iptc( 
                     { 
-                        "Iptc.Application2.ObjectName": t[:64], 
-                        "Iptc.Application2.Caption": d, 
-                        "Iptc.Application2.Keywords": keyword_list, 
+                        "Iptc.Application2.ObjectName": title[:64],
+                        "Iptc.Application2.Caption": description,
+                        "Iptc.Application2.Keywords": keywords,
                     } 
                 ) 
                 img.modify_xmp( 
                     { 
-                        "Xmp.dc.title": t, 
-                        "Xmp.dc.description": d, 
-                        "Xmp.dc.subject": keyword_list, 
+                        "Xmp.dc.title": title,
+                        "Xmp.dc.description": description,
+                        "Xmp.dc.subject": keywords,
                     } 
                 ) 
                 self.log("   [OK] Metadata written via exiv2.") 
+                return True
         except Exception as ex: 
             self.log(f"   [!] exiv2 subsystem error: {ex}") 
+            return False
  
     def reset_ui(self, success=False): 
         mode_status = { 
@@ -2363,16 +2401,27 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             self.trends_empty_hint.grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.run_on_ui(_clear_table) 
  
-        threading.Thread(target=self.photo_trends_worker, daemon=True).start() 
+        options = {
+            "api_key": self.api_key.get(),
+            "model": self.model_name.get(),
+            "custom_model": self.custom_model_name.get().strip(),
+            "provider": self.ai_provider.get(),
+            "language": self.language.get(),
+        }
+        threading.Thread(
+            target=self.photo_trends_worker, args=(options,), daemon=True
+        ).start() 
  
-    def photo_trends_worker(self): 
-        api_key = self.api_key.get() 
-        final_model = self.model_name.get() 
+    def photo_trends_worker(self, options): 
+        api_key = options["api_key"]
+        final_model = options["model"]
+        provider = options["provider"]
+        language = options["language"]
         if final_model in ["Custom model...", "Vlastní model..."]: 
-            final_model = self.custom_model_name.get().strip() 
+            final_model = options["custom_model"]
             if not final_model: 
                 self.run_on_ui(lambda: messagebox.showerror(
-                    "Error" if self.language.get() == "English" else "Chyba",
+                    "Error" if language == "English" else "Chyba",
                     self.t("msg_error_custom_model")
                 ))
                 self.processing = False
@@ -2382,18 +2431,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 return
 
         prompt = (
-            "You are a professional microstock data parsing assistant. Your task is to generate an accurate, " 
-            "commercially valid list of trending search phrases exactly matching the published intelligence from " 
-            "official agency source trends pages for 2026.\n\n" 
-            "MANDATORY HISTORICAL AND LIVE SOURCING TO ARRANGE:\n" 
-            "- Shutterstock: Fetch the current high-growth search tags and keyword phrases from https://www.shutterstock.com/trends\n" 
-            "- Dreamstime: Fetch the trending search keywords from https://www.dreamstime.com/popular-searches and the official https://www.dreamstime.com/newsletter-trends database\n" 
-            "- iStock / Getty: Fetch the data matching insights from https://www.istockphoto.com/cs/visual-gps/insights\n" 
-            "- Adobe Stock, Alamy, Freepik, Pond5, 123RF: Extract their official active high-volume keyword tags.\n\n" 
-            "OUTPUT COMPLIANCE AND LANGUAGE:\n" 
-            "Provide exactly 10 distinct hot search phrases or key-terms for each of the following 8 networks: " 
+            "You are a professional microstock ideation assistant. Generate commercially relevant "
+            "visual topics and search phrases suitable for portfolio planning. These suggestions are "
+            "creative AI recommendations, not verified live marketplace statistics.\n\n"
+            "Provide exactly 10 distinct topic phrases for each of the following 8 networks: " 
             "Shutterstock, Adobe Stock, iStock, Alamy, Dreamstime, Freepik, Pond5, 123RF.\n" 
-            "CRITICAL: Translate all generated phrase strings and write them entirely in ENGLISH. " 
+            "Write all phrase strings entirely in ENGLISH. " 
             "Return the data strictly as a single clean valid JSON array of objects. Do NOT use markdown code blocks or any extra text. Only raw JSON string.\n\n" 
             "JSON structure template:\n" 
             "[\n" 
@@ -2403,7 +2446,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "]" 
         ) 
  
-        if self.ai_provider.get() == "Google Gemini": 
+        if provider == "Google Gemini": 
             endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{final_model}:generateContent?key={api_key}" 
             payload = {"contents": [{"parts": [{"text": prompt}]}]} 
         else: 
@@ -2415,7 +2458,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         for attempt in range(3): 
             try: 
                 self.set_photo_progress(0.3 + (attempt * 0.1)) 
-                if self.ai_provider.get() == "Google Gemini": 
+                if provider == "Google Gemini": 
                     response = requests.post(endpoint, json=payload, timeout=60) 
                     if response.status_code == 200: 
                         data = response.json() 
@@ -2509,7 +2552,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         if not items: 
             messagebox.showwarning( 
                 "Warning" if self.language.get() == "English" else "Varování", 
-                "Table is empty. Click SCAN MARKET button first." if self.language.get() == "English" else "Tabulka je prázdná. Nejprve klikněte na tlačítko SKENOVAT TRH.", 
+                "Table is empty. Generate ideas first." if self.language.get() == "English" else "Tabulka je prázdná. Nejprve vygenerujte nápady.", 
             ) 
             return 
  
@@ -2525,7 +2568,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
         try: 
             with open(txt_path, "w", encoding="utf-8") as f: 
-                header_text = "LIST OF CURRENT OFFICIAL STOCK TRENDS - Exported: " if self.language.get() == "English" else "SEZNAM AKTUÁLNÍCH OFICIÁLNÍCH TRENDŮ FOTOBANEK - Exportováno: "
+                header_text = "AI-GENERATED MICROSTOCK IDEAS (NOT LIVE MARKET DATA) - Exported: " if self.language.get() == "English" else "NÁPADY AI PRO FOTOBANKY (NEJDE O ŽIVÁ TRŽNÍ DATA) - Exportováno: "
                 f.write( 
                     f"{header_text}{time.strftime('%Y-%m-%d %H:%M:%S')}\n" 
                 ) 
