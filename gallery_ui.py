@@ -5,7 +5,7 @@ import tkinter as tk
 
 from PIL import Image, ImageOps, ImageTk
 from pathlib import Path
-from microstock_utils import RAW_EXTENSIONS
+from microstock_utils import RAW_EXTENSIONS, profiled_rgb, upright_image
 
 
 class ThumbnailGallery(tk.Canvas):
@@ -176,9 +176,9 @@ class ThumbnailGallery(tk.Canvas):
         else:
             with Image.open(path) as source:
                 source.draft("RGB", size)
-                image = ImageOps.exif_transpose(source)
+                image = upright_image(source)
                 image.thumbnail(size)
-                return image.convert("RGB")
+                return profiled_rgb(image)
         image.thumbnail(size)
         return image.convert("RGB")
 

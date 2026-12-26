@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from PIL import Image
-from microstock_utils import release_accelerator_memory
+from microstock_utils import ImageLimitError, interruptible_request, metadata_preview, parse_metadata_response, release_accelerator_memory
+from offline_image_generator import choose_device
 
 
 OFFLINE_METADATA_MODELS = {
@@ -117,6 +118,10 @@ def _resolve(mapping: dict[str, str], value: str) -> str:
     return mapping.get(value, value)
 
 
+class OfflineMetadataFormatError(ValueError):
+    retryable = False
+
+
 class OfflineMetadataGenerator:
     """Generate stock metadata with a local vision-language model."""
 
@@ -148,19 +153,11 @@ class OfflineMetadataGenerator:
         requested = (device_choice or "Auto").lower()
         if requested.startswith("auto"):  # "Auto" or the Czech "Automaticky"
             requested = "auto"
-        if requested.startswith("cuda") or (requested == "auto" and torch.cuda.is_available()):
-            device = "cuda"
-            dtype = torch.float16
-        elif requested.startswith("mps") or (
-            requested == "auto"
-            and hasattr(torch.backends, "mps")
-            and torch.backends.mps.is_available()
-        ):
-            device = "mps"
-            dtype = torch.float16
-        else:
-            device = "cpu"
-            dtype = torch.float32
+        backend = requested.split()[0] if requested else "auto"
+        device = choose_device(backend if backend in {"auto", "cuda", "mps"} else "cpu",
+                               cuda_available=torch.cuda.is_available(),
+                               mps_available=hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+        dtype = torch.float32 if device == "cpu" else torch.float16
 
         self.logger(f"Loading offline metadata model: {model_id}")
         processor = AutoProcessor.from_pretrained(model_id, local_files_only=False)
@@ -192,8 +189,7 @@ class OfflineMetadataGenerator:
             '"description":"max 250 characters","keywords":["up to 50 distinct English keywords"]}. '
             "Do not use markdown. Do not identify private individuals or claim unsupported facts."
         )
-        with Image.open(image_path) as source:
-            image = source.convert("RGB")
+        image = metadata_preview(image_path)
         messages = [{"role": "user", "content": [
             {"type": "image", "image": image},
             {"type": "text", "text": prompt},
@@ -204,11 +200,21 @@ class OfflineMetadataGenerator:
         inputs = self._processor(text=[text], images=[image], return_tensors="pt")
         target = next(self._model.parameters()).device
         inputs = {name: value.to(target) for name, value in inputs.items()}
+        thinking = "thinking" in _resolve(OFFLINE_METADATA_MODELS, model_choice).casefold()
+        budget = 4096 if thinking else 700
         with torch.inference_mode():
-            output = self._model.generate(**inputs, max_new_tokens=700, do_sample=False)
-        prompt_length = inputs["input_ids"].shape[1]
-        generated = output[:, prompt_length:]
-        return self._processor.batch_decode(generated, skip_special_tokens=True)[0].strip()
+            output = self._model.generate(**inputs, max_new_tokens=budget, do_sample=False)
+        generated = output[:, inputs["input_ids"].shape[1]:]
+        answer = self._processor.batch_decode(generated, skip_special_tokens=not thinking)[0]
+        if thinking:
+            _, separator, answer = answer.rpartition("</think>")
+            if not separator:
+                raise OfflineMetadataFormatError("Qwen did not finish reasoning. Try an Instruct model. / "
+                                                 "Qwen nedokončil úvahu. Zkuste model Instruct.")
+            answer = answer.removesuffix("<|im_end|>").strip()
+        if not parse_metadata_response(answer)[2]:
+            raise OfflineMetadataFormatError("Qwen returned incomplete metadata. / Qwen vrátil neúplná metadata.")
+        return answer.strip()
 
 
 def generate_online_image(
@@ -267,7 +273,7 @@ def generate_online_image(
 def stability_upscale(
     image: Image.Image, *, api_key: str, model_choice: str,
     prompt: str = "Preserve the original image faithfully with natural fine detail.",
-    timeout: int = 360,
+    timeout: int = 360, stop_event=None,
 ) -> Image.Image:
     """Upscale an image with Stability AI Fast, Conservative, or Creative."""
     if not api_key:
@@ -276,7 +282,7 @@ def stability_upscale(
     mode = _resolve(ONLINE_UPSCALE_MODELS, model_choice)
     width, height = image.size
     if mode in {"fast", "creative"} and width * height > STABILITY_SMALL_INPUT_MAX_PIXELS:
-        raise ValueError(
+        raise ImageLimitError(
             f"The image is {width}x{height} px ({width * height / 1_000_000:.1f} MP), but Stability "
             f"{mode.capitalize()} Upscale accepts at most about 1 MP. Choose Stable Conservative "
             "Upscale or the offline Real-ESRGAN upscaler for larger images."
@@ -288,8 +294,10 @@ def stability_upscale(
     data = {"output_format": "jpeg"}
     if mode in {"conservative", "creative"}:
         data["prompt"] = prompt
-    response = requests.post(
-        f"https://api.stability.ai/v2beta/stable-image/upscale/{mode}",
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError("Upscale stopped.")
+    response = interruptible_request(
+        stop_event, requests.post, f"https://api.stability.ai/v2beta/stable-image/upscale/{mode}",
         headers=headers,
         files={"image": ("image.jpg", source.getvalue(), "image/jpeg")},
         data=data,
@@ -314,13 +322,20 @@ def stability_upscale(
     result_url = f"https://api.stability.ai/v2beta/results/{generation_id}"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        result = requests.get(
-            result_url,
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Upscale stopped.")
+        result = interruptible_request(
+            stop_event, requests.get, result_url,
             headers={"Authorization": f"Bearer {api_key}", "Accept": "image/*"},
             timeout=60,
         )
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Upscale stopped.")
         if result.status_code == 202:
-            time.sleep(5)
+            if stop_event is None:
+                time.sleep(5)
+            else:
+                stop_event.wait(5)
             continue
         _raise_api_error(result, "Stability AI")
         return Image.open(io.BytesIO(result.content)).convert("RGB")

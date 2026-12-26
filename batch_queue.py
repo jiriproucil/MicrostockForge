@@ -13,7 +13,7 @@ import uuid
 from version import APP_VERSION
 from pathlib import Path
 
-from microstock_utils import (RAW_EXTENSIONS, profiled_rgb, publish_new_file, safe_output_path,
+from microstock_utils import (RAW_EXTENSIONS, upright_image, profiled_rgb, publish_new_file, safe_output_path, save_stock_jpeg,
                               write_embedded_metadata, write_json_atomic, write_stock_csv_files)
 
 
@@ -87,7 +87,7 @@ class BatchQueue:
                             status="pending" if needs_upscale else "review", error="", output=output, target=output)
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, *, recover_external_sources=False):
         path = Path(path)
         with path.open(encoding="utf-8") as stream:
             data = json.load(stream)
@@ -103,12 +103,25 @@ class BatchQueue:
         if location.name == ".microstockforge-v3" and location.parent != folder:
             actual = location.parent
             for item in data["items"]:
+                if recover_external_sources and Path(item["source"]).parent != folder:
+                    # Keep a legacy external target external when a library moves.
+                    continue
                 item["source"] = str(actual / Path(item["source"]).name)
                 for field in ("output", "target"):
                     if item.get(field):
                         item[field] = str(actual / "JPG-v3" / Path(item[field]).name)
             data["folder"] = data["options"]["folder"] = str(actual)
             folder = actual
+        if recover_external_sources:
+            # Older libraries stored the resolved target of external symlinks.
+            # Keep these records for recovery without treating them as local photos.
+            local = []
+            for item in data["items"]:
+                if Path(item["source"]).resolve().parent == folder:
+                    local.append(item)
+                else:
+                    data.setdefault("unavailable_link_items", []).append(item)
+            data["items"] = local
         ids = set()
         claims = {}
         for item in data["items"]:
@@ -405,7 +418,7 @@ class BatchQueue:
     @staticmethod
     def _copy_jpg(source_path, target):
         """Create a JPG copy for a manually described source, without any AI."""
-        from PIL import Image, ImageOps
+        from PIL import Image
         with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
         try:
@@ -413,9 +426,8 @@ class BatchQueue:
                 shutil.copy2(source_path, temporary)
             else:
                 with Image.open(source_path) as source:
-                    image = profiled_rgb(ImageOps.exif_transpose(source))
-                    image.save(temporary, "JPEG", quality=100, subsampling=0, dpi=(300, 300),
-                               icc_profile=image.info.get("icc_profile"))
+                    image = profiled_rgb(upright_image(source))
+                    save_stock_jpeg(image, temporary)
             publish_new_file(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -424,7 +436,7 @@ class BatchQueue:
         if not item.get("output") or not Path(item["output"]).is_file():
             self.prepare_output(item, prepare or self._copy_jpg)
 
-    def export(self, selected=None, prepare=None):
+    def export(self, selected=None, prepare=None, *, max_jpeg_bytes=None):
         """Write reviewed metadata to every finished JPG and publish CSV for the rows that succeeded.
 
         A row whose JPG cannot be written keeps its ``review`` status and error and is
@@ -452,7 +464,7 @@ class BatchQueue:
                             "Prepared JPG is missing; resume the batch. / Připravený JPG chybí; obnovte dávku.")
                     metadata = clean_metadata(**item["metadata"])
                     title, description, keywords = metadata["title"], metadata["description"], metadata["keywords"]
-                    write_embedded_metadata(target,
+                    write_embedded_metadata(target, max_jpeg_bytes=max_jpeg_bytes,
                         exif_data={"Exif.Image.XPTitle": title, "Exif.Image.XPComment": description,
                                    "Exif.Image.XPKeywords": ", ".join(keywords)},
                         iptc_data={"Iptc.Application2.ObjectName": title[:64],

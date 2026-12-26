@@ -9,9 +9,11 @@ import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from PIL import Image
 
 from ai_backends import OfflineMetadataGenerator
-from offline_image_generator import OfflineImageGenerator
+from microstock_utils import ImageLimitError
+from offline_image_generator import DeviceUnavailableError, OfflineImageGenerator, choose_device
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "app.py"
@@ -36,7 +38,8 @@ class WorkflowTests(unittest.TestCase):
         self.stop_at = None
         self.raise_at = None
         namespace = dict(
-            Path=Path, time=time, FAILED_FILE_RETRY_ROUNDS=3,
+            Path=Path, Image=Image, time=time, FAILED_FILE_RETRY_ROUNDS=3,
+            DeviceUnavailableError=DeviceUnavailableError,
             FAILED_FILE_RETRY_PAUSE=60, OFFLINE_IMAGE_MODELS={},
             recommended_dimensions=lambda _: (512, 512),
             release_accelerator_memory=gc.collect,
@@ -170,6 +173,40 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.events.count("metadata a.jpg"), 2)
         self.assertEqual(len(self.exports), 2)
         self.app.reset_ui.assert_called_once_with(success=True)
+
+    def test_size_limit_does_not_resubmit_an_online_upscale(self):
+        self.options.update(complete_create_enabled=False, complete_upscale_mode="Online")
+        self.app._pause = Mock()
+        prepare = Mock(side_effect=[ImageLimitError("JPEG limit"), Path("JPG/b.jpg")])
+        self.app.gui_process_image_ai = prepare
+        self.run_worker()
+        self.assertEqual([call.args[0].name for call in prepare.call_args_list], ["a.jpg", "b.jpg"])
+        self.app._pause.assert_not_called()
+        self.assertEqual(self.exports, [{"filename": str(Path("JPG/b.jpg"))}])
+
+    def test_missing_offline_device_skips_retry_pauses(self):
+        for backend in ("cuda", "mps"):
+            with self.subTest(backend=backend):
+                self.options["compute_engine"] = backend
+                self.app._pause = Mock()
+                def analyze(_path, _model, requested):
+                    return choose_device(requested, cuda_available=False, mps_available=False)
+                analyze_once = Mock(side_effect=analyze)
+                self.app.offline_metadata_generator.analyze = analyze_once
+                self.app.reset_ui.reset_mock()
+                self.run_worker()
+                analyze_once.assert_called_once()
+                self.app._pause.assert_not_called()
+
+    def test_user_cancelled_creation_logs_stop(self):
+        def cancel(**_options):
+            self.app.stop_event.set()
+            raise InterruptedError("Generation stopped.")
+        self.app.log = Mock()
+        self.app.image_generator.generate = cancel
+        self.run_worker()
+        self.app.log.assert_any_call("generation_stopped")
+        self.assertFalse(any("Image creation failed" in str(call) for call in self.app.log.call_args_list))
 
     def test_upscale_retry_releases_metadata_before_reloading_engines(self):
         self.fail_prepare_once = True

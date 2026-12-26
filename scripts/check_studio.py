@@ -3,6 +3,7 @@ import argparse
 import json
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from tkinter import messagebox
@@ -15,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import app
 from microstock_utils import read_embedded_metadata, write_embedded_metadata
+from studio_library import open_library
+from batch_queue import fingerprint
 
 
 class TestStudio(app.FinalStockAIEnhancerApp):
@@ -35,6 +38,93 @@ def wait(window, predicate, timeout=90):
     window.update()
 
 
+def check_ai_controls(window, folder):
+    window.select_page("settings")
+    wait(window, window.lbl_trend_provider.winfo_ismapped, timeout=5)
+    assert window.lbl_platform.cget("text") == window.t("lbl_platform")
+    assert window.lbl_trend_provider.cget("text") == window.t("lbl_trend_provider")
+    window.ai_provider.set("Google Gemini")
+    window.on_provider_change("Google Gemini")
+    window.model_name.set("Custom model...")
+    window.trend_custom_model.set("gemini-test")
+    window.show_provider_key("OpenAI ChatGPT")
+    assert window.ai_provider.get() == "Google Gemini"
+    for provider in ("OpenAI ChatGPT", "Google Gemini"):
+        window.ai_provider.set(provider)
+        window.on_provider_change(provider)
+    assert (window.model_name.get(), window.trend_custom_model.get()) == ("Custom model...", "gemini-test")
+    window.google_api_key.set("local-test")
+    window.select_page("photo_trends")
+    submitted, release = threading.Event(), threading.Event()
+
+    def trends(*_args, **kwargs):
+        assert kwargs["json"]["generationConfig"]["responseMimeType"] == "application/json"
+        submitted.set()
+        release.wait(5)
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"content": {"parts": [
+            {"thought": True, "text": "Draft"}, {"text": '[{"platform":"Adobe","phrase":"coffee"}]'}]}}]}
+        return response
+
+    with patch.object(app.requests, "post", side_effect=trends):
+        window.photo_start_btn.invoke()
+        wait(window, submitted.is_set)
+        window.select_page("workspace")
+        assert not window.workspace.busy
+        window.select_page("photo_trends")
+        assert window.current_page == "photo_trends"
+        release.set()
+        wait(window, lambda: not window.running_trends)
+        row, = window.tree.get_children()
+        assert tuple(window.tree.item(row, "values")) == ("Adobe", "coffee")
+
+    invalid = Mock(status_code=200)
+    invalid.json.return_value = {"candidates": []}
+    with patch.object(app.requests, "post", return_value=invalid), patch.object(window.gemini_pacer, "wait", return_value=True):
+        window.photo_start_btn.invoke()
+        wait(window, lambda: not window.running_trends)
+        assert not window.tree.get_children()
+        assert window.photo_export_btn.cget("state") == "disabled"
+
+    window.select_page("generate_images")
+    window.image_mode.set("Online")
+    window.image_online_provider.set("OpenAI")
+    window.openai_api_key.set("local-test")
+    window.image_prompt_text.insert("1.0", "Test cancellation")
+    output = folder / "cancelled-generation"
+    window.image_output_folder.set(str(output))
+    window.image_count.set("3")
+    submitted.clear()
+    release.clear()
+
+    def generate(**_kwargs):
+        submitted.set()
+        release.wait(5)
+        return Image.new("RGB", (32, 32))
+
+    with patch.object(app, "generate_online_image", side_effect=generate) as generate_request:
+        try:
+            window.image_generate_button.invoke()
+            wait(window, submitted.is_set)
+            window.image_generate_button.invoke()
+            assert window.generating_images
+            assert window.image_generation_status.cget("text") == window.t("generation_finishing_online")
+            window.select_page("workspace")
+            assert window.current_page == "workspace" and window.workspace.busy
+            window.select_page("generate_images")
+            release.set()
+            wait(window, lambda: not window.generating_images)
+            saved, = output.glob("*.jpg")
+            assert generate_request.call_count == 1
+            summary = window.t("generation_partial").format(1, 3, saved)
+            assert window.image_generation_status.cget("text") == summary
+            assert summary in window.activity_lines
+            assert window.generated_preview_image is not None
+        finally:
+            release.set()
+    window.select_page("workspace")
+
+
 def save_demo_preview(window, destination):
     """Capture just the test window, displaying only the sample folder's name."""
     window.workspace.path_label.configure(text="Portfolio")
@@ -47,20 +137,51 @@ def save_demo_preview(window, destination):
     image.convert("RGB").save(destination)
 
 
+def check_link_recovery(window, folder):
+    library = folder.parent / "Link recovery"
+    library.mkdir()
+    source = folder / "Americano.jpg"
+    job = open_library(library, {".jpg"})
+    job.data["unavailable_link_items"] = [{"source": str(source), "fingerprint": fingerprint(source),
+        "manual": True, "draft": {"title": "Recovered draft", "description": "", "keywords": []}}]
+    job.save()
+    workspace = window.workspace
+    workspace.open_folder(library)
+    wait(window, lambda: not workspace.loading)
+    assert workspace.links_btn.winfo_ismapped()
+    workspace.links_btn.invoke()
+    window.update()
+    dialog = window.grab_current()
+    controls = (widget for frame in dialog.winfo_children() for widget in frame.winfo_children())
+    import_copy = next(w for w in controls if isinstance(w, app.ctk.CTkButton)
+                       and w.cget("text") == workspace.tr("Importovat kopii", "Import copy"))
+    import_copy.invoke()
+    wait(window, lambda: not workspace.loading and bool(workspace.edit_ids))
+    assert workspace.fields[0].get() == "Recovered draft"
+    assert not workspace.links_btn.winfo_ismapped()
+    assert (library / source.name).read_bytes() == source.read_bytes()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--preview", type=Path)
+    parser.add_argument("--language", choices=("en", "cs"), default="cs")
     args = parser.parse_args()
+    english = args.language == "en"
     import skimage
     data = Path(skimage.__file__).parent / "data"
     with tempfile.TemporaryDirectory() as base:
         folder = Path(base) / "Portfolio"
         folder.mkdir()
-        for src, name in (("coffee.png", "Americano"), ("astronaut.png", "Astronaut"),
-                          ("chelsea.png", "Chelsea"), ("camera.png", "Fotograf"),
-                          ("hubble_deep_field.jpg", "Hluboký vesmír"), ("moon.png", "Měsíc"),
-                          ("rocket.jpg", "Raketa"), ("motorcycle_left.png", "Dílna")):
+        for src, name in (
+            ("coffee.png", "Americano"), ("astronaut.png", "Astronaut"), ("chelsea.png", "Chelsea"),
+            ("camera.png", "Photographer" if english else "Fotograf"),
+            ("hubble_deep_field.jpg", "Deep Space" if english else "Hluboký vesmír"),
+            ("moon.png", "Moon" if english else "Měsíc"),
+            ("rocket.jpg", "Rocket" if english else "Raketa"),
+            ("motorcycle_left.png", "Workshop" if english else "Dílna"),
+        ):
             with Image.open(data / src) as im:
                 im.thumbnail((500, 360))
                 im.convert("RGB").save(folder / (name + ".jpg"), quality=94)
@@ -70,6 +191,7 @@ def main():
                 "Xmp.dc.subject": ["espresso", "coffee", "cup", "caffeine", "drink"]})
         original = first.read_bytes()
         window = TestStudio()
+        window.language.set("English" if english else "Čeština")
         w = window.workspace
         def unexpected(*args, **_):
             raise AssertionError(args)
@@ -85,8 +207,25 @@ def main():
                 if args.preview:
                     args.preview.mkdir(parents=True, exist_ok=True)
                     wait(window, lambda: len(w.tree.cache) >= len(w.rows))
-                    save_demo_preview(window, args.preview / "Knihovna.png")
+                    assert w.export_btn.cget("text") == ("Export selection" if english else "Exportovat výběr")
+                    save_demo_preview(window, args.preview / ("Library.png" if english else "Knihovna.png"))
                 ids = list(w.rows)
+                w.tree._choose(ids[0], 0)
+                window.update()
+                w.fields[1].insert("1.0", "Unsaved edit ")
+                with patch.object(messagebox, "askyesnocancel", return_value=None) as cancel:
+                    w.tree._choose(ids[2], 0)
+                    window.update()
+                    assert w.tree.selection() == (ids[0],)
+                    assert (w.tree.anchor_id, w.tree.focused_id) == (ids[0], ids[0])
+                    w.search.set("no-match-for-this-query")
+                    assert w.search.get() == "" and len(w.tree.get_children()) == len(ids)
+                    assert cancel.call_count == 2
+                    window.language.set("Čeština" if english else "English")
+                    window.update()
+                    assert w.dirty and cancel.call_count == 2
+                    window.language.set("English" if english else "Čeština")
+                w.clear_fields(w.baseline)
                 w.tree.selection_set(ids[:2])
                 window.update()
                 w.fields[1].insert("1.0", "Shared description")
@@ -139,7 +278,7 @@ def main():
                 w.set_action("3")
                 window.update()
                 if args.preview:
-                    save_demo_preview(window, args.preview / "Zpracovani.png")
+                    save_demo_preview(window, args.preview / ("Processing.png" if english else "Zpracovani.png"))
                 if args.gpu:
                     w.tree.selection_set(ids[3:4])
                     window.update()
@@ -176,9 +315,14 @@ def main():
                     window.select_page(page)
                     window.update()
                     assert window.current_page == page
+                window.select_page("settings")
+                assert window.lbl_trend_provider.cget("text") == ("STOCK IDEAS PROVIDER" if english else "POSKYTOVATEL PRO TRENDY")
+                assert window.lbl_platform.cget("text") == ("API KEY PROVIDER" if english else "POSKYTOVATEL API KLÍČE")
                 window.language.set("English")
                 window.update()
                 assert w.export_btn.cget("text") == "Export selection"
+                check_ai_controls(window, folder)
+                check_link_recovery(window, folder)
                 assert not errors, errors
             print("PASS: folder, editor, partial batch changes, drafts, filter, export, selection-scoped AI, navigation, language"
                   + (", real CUDA upscale + metadata" if args.gpu else ""), file=sys.__stdout__)

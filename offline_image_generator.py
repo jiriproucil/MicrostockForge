@@ -10,7 +10,7 @@ import re
 import time
 from pathlib import Path
 from typing import Callable
-from microstock_utils import release_accelerator_memory
+from microstock_utils import release_accelerator_memory, save_stock_jpeg
 
 
 DEFAULT_MODEL = "stabilityai/stable-diffusion-xl-base-1.0"
@@ -48,6 +48,10 @@ def recommended_dimensions(model_source: str) -> tuple[int, int]:
     return 1024, 1024
 
 
+class DeviceUnavailableError(RuntimeError):
+    retryable = False
+
+
 def choose_device(
     requested: str,
     *,
@@ -65,9 +69,9 @@ def choose_device(
             return "mps"
         return "cpu"
     if normalized == "cuda" and not cuda_available:
-        raise RuntimeError("CUDA was selected, but no compatible NVIDIA GPU is available.")
+        raise DeviceUnavailableError("CUDA was selected, but no compatible NVIDIA GPU is available.")
     if normalized == "mps" and not mps_available:
-        raise RuntimeError("MPS was selected, but Apple GPU acceleration is not available.")
+        raise DeviceUnavailableError("MPS was selected, but Apple GPU acceleration is not available.")
     return normalized
 
 
@@ -293,6 +297,7 @@ class OfflineImageGenerator:
         seed: int = -1,
         count: int = 1,
         progress: Callable[[float, str], None] | None = None,
+        stop_event=None,
     ) -> list[Path]:
         prompt = prompt.strip()
         if not prompt:
@@ -301,6 +306,15 @@ class OfflineImageGenerator:
         steps = max(1, min(int(steps), 100))
         count = max(1, min(int(count), 20))
         guidance_scale = float(guidance_scale)
+        def check_stop():
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("Generation stopped.")
+
+        def after_step(_pipeline, _step, _timestep, values):
+            check_stop()
+            return values
+
+        check_stop()
         resolved_device = self.resolve_device(device)
         try:
             pipeline = self._load_pipeline(model_source, resolved_device, offline_only)
@@ -332,6 +346,7 @@ class OfflineImageGenerator:
 
         paths: list[Path] = []
         for index in range(1, count + 1):
+            check_stop()
             image_seed = seed + index - 1
             generator = torch.Generator(device="cpu").manual_seed(image_seed)
             call_args = {
@@ -346,10 +361,20 @@ class OfflineImageGenerator:
                 call_args["max_sequence_length"] = 256
             if negative_prompt and not is_turbo and not is_flux:
                 call_args["negative_prompt"] = negative_prompt.strip()
-            result = pipeline(**call_args)
+            if stop_event is not None:
+                call_args["callback_on_step_end"] = after_step
+            try:
+                result = pipeline(**call_args)
+            except InterruptedError:
+                # Diffusers normally resets stateful caches and offload hooks on return.
+                cleanup = getattr(pipeline, "maybe_free_model_hooks", None)
+                if cleanup is not None:
+                    cleanup()
+                raise
+            check_stop()
             image = result.images[0].convert("RGB")
             target = unique_output_path(output_dir, prompt, index)
-            image.save(target, "JPEG", quality=100, subsampling=0, dpi=(300, 300))
+            save_stock_jpeg(image, target)
             paths.append(target)
             if progress:
                 progress(index / count, str(target))

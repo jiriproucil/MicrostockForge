@@ -1,9 +1,12 @@
 """A folder is the persistent unit of work in the v3 studio."""
 import re
+import shutil
+import tempfile
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from batch_queue import BatchQueue, clean_metadata, fingerprint
-from microstock_utils import read_embedded_metadata
+from microstock_utils import IMAGE_EXTENSIONS, library_image_files, publish_new_file, read_embedded_metadata
 from version import APP_VERSION
 
 
@@ -14,12 +17,14 @@ def embedded_fields(source):
         return {}
 
     def value(key, fallback, xp):
-        field = xmp.get(key) or iptc.get(fallback) or exif.get(xp) or ""
-        if isinstance(field, dict):
-            field = field.get("x-default") or next(iter(field.values()), "")
-        if isinstance(field, (tuple, list)):
-            field = field[0] if field else ""
-        return re.sub(r'^lang="[^"]+"\s*', "", str(field)).strip()
+        for field in (xmp.get(key), iptc.get(fallback), exif.get(xp)):
+            if isinstance(field, dict):
+                field = [field.get('lang="x-default"'), field.get("x-default"), *field.values()]
+            for entry in field if isinstance(field, (tuple, list)) else (field,):
+                text = re.sub(r'^lang="[^"]+"\s*', "", str(entry or "")).strip()
+                if text:
+                    return text
+        return ""
 
     title = value("Xmp.dc.title", "Iptc.Application2.ObjectName", "Exif.Image.XPTitle")
     desc = value("Xmp.dc.description", "Iptc.Application2.Caption", "Exif.Image.XPComment")
@@ -30,26 +35,134 @@ def embedded_fields(source):
     return {"title": title, "description": desc, "keywords": list(words)} if title or desc or words else {}
 
 
+def _link_signature(path):
+    try:
+        return fingerprint(path)
+    except (OSError, RuntimeError):
+        return []
+
+
+def _link_issues(job, links):
+    by_target = defaultdict(list)
+    for alias, target in links.items():
+        by_target[target or alias].append(alias)
+    issues = []
+    archived_targets = set()
+    for record in job.data.get("unavailable_link_items", []):
+        source = Path(record["source"])
+        aliases = by_target.get(source, [])
+        issues.append((aliases[0] if aliases else None, source, record))
+        archived_targets.add(source)
+    imported = {(Path(row["link_origin"]), tuple(row["link_signature"])) for row in job.data["items"]
+                if row.get("link_origin") and "link_signature" in row}
+    for target, aliases in by_target.items():
+        if target in archived_targets:
+            continue
+        signature = tuple(_link_signature(target))
+        if (target, signature) not in imported:
+            issues.append((aliases[0], target, None))
+    return issues
+
+
+def import_link_copy(job, issue, replacement=None):
+    """Import an explicitly chosen photo. Only reviewed text follows the archived row."""
+    alias, origin, record = issue
+    folder = Path(job.data["folder"])
+    with job.lock:
+        if issue not in job.link_issues:
+            raise ValueError("Obnovte knihovnu. / Refresh the library.")
+        if replacement is None and alias is not None and alias.resolve() != origin:
+            raise ValueError("Odkaz se změnil. / The link changed. Refresh the library.")
+        source = Path(replacement or origin).resolve(strict=True)
+        if not source.is_file() or source.suffix.lower() not in IMAGE_EXTENSIONS:
+            raise ValueError("Vyberte soubor s obrázkem. / Choose an image file.")
+        signature = fingerprint(source)
+        if replacement is None and record and record["fingerprint"] != signature:
+            raise ValueError("Původní obrázek se změnil. Vyberte náhradní soubor. / The original changed. Choose a replacement.")
+        updated = BatchQueue(job.path, job.snapshot())
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as stream:
+            staged = Path(stream.name)
+        target = None
+        try:
+            shutil.copy2(source, staged)
+            if fingerprint(source) != signature:
+                raise OSError("Obrázek se během kopírování změnil. / Image changed while copying.")
+            index = 1
+            while True:
+                name = source.name if index == 1 else f"{source.stem} ({index}){source.suffix}"
+                try:
+                    publish_new_file(staged, folder / name)
+                    target = folder / name
+                    break
+                except FileExistsError:
+                    index += 1
+            updated.add_files([target])
+            row = updated.data["items"][-1]
+            row.update(link_origin=str(origin), link_signature=_link_signature(origin))
+            if record:
+                updated.data["unavailable_link_items"].remove(record)
+                if record.get("draft") or record.get("metadata"):
+                    draft = record.get("draft")
+                    row.update(draft=draft, metadata=None if draft else record["metadata"],
+                               done=not draft, status="draft" if draft else "review", inspected=2,
+                               manual=bool(record.get("manual")), metadata_revision=updated._next_metadata_revision(row))
+            updated.save()
+        except Exception:
+            if target is not None:
+                target.unlink(missing_ok=True)
+            raise
+        finally:
+            staged.unlink(missing_ok=True)
+        job.data = updated.data
+        job.link_issues.remove(issue)
+        return target
+
+
 def open_library(folder, extensions):
     folder = Path(folder).resolve()
-    files = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in extensions),
-                   key=lambda p: p.name.casefold())
+    links = {}
+    files = library_image_files(folder, extensions, external_links=links)
     path = folder / ".microstockforge-v3" / "workspace.json"
     if path.exists():
-        job = BatchQueue.load(path)
+        job = BatchQueue.load(path, recover_external_sources=True)
     else:
         job = BatchQueue(path, {"schema": 1, "version": APP_VERSION, "folder": str(folder),
                                 "options": {"mode": "2", "folder": str(folder)},
                                 "creation": "pending", "items": [], "exports": []})
     # A replaced source is a new photograph, even when the name is unchanged.
-    existing = {str(p.resolve()): fingerprint(p) for p in files}
-    job.data["items"] = [i for i in job.data["items"] if existing.get(i["source"]) == i["fingerprint"]]
+    originals = job.data["items"]
+    stored_names = {item["source"] for item in originals}
+    current = {str(p): fingerprint(p) for p in files}
+
+    def rename_key(source, signature):
+        return Path(source).name.casefold(), tuple(signature)
+
+    missing = Counter(rename_key(item["source"], item["fingerprint"]) for item in originals
+                      if item["source"] not in current)
+    added = defaultdict(list)
+    for source in current.keys() - stored_names:
+        added[rename_key(source, current[source])].append(source)
+
+    retained = []
+    for item in originals:
+        source = item["source"]
+        if source not in current:
+            key = rename_key(source, item["fingerprint"])
+            if missing[key] == 1 and len(added[key]) == 1:
+                source = added[key][0]
+        if current.get(source) == item["fingerprint"]:
+            item["source"] = source
+            retained.append(item)
+    job.data["items"] = retained
     job.add_files(files)
     for item in job.data["items"]:
-        if "inspected" in item:
+        if item.get("inspected") == 2:
             continue
-        item["inspected"] = True
-        if item.get("metadata") or item.get("draft"):
+        previous_import = item.get("inspected")
+        item["inspected"] = 2
+        # Re-read empty fields and incomplete automatic imports from 3.0.0.
+        # Explicit edits, including intentionally empty drafts, take precedence.
+        if item.get("metadata") or item.get("manual") or (item.get("draft") and not previous_import):
             continue
         fields = embedded_fields(item["source"])
         if fields:
@@ -58,10 +171,11 @@ def open_library(folder, extensions):
             except ValueError:
                 item["draft"] = fields
             else:
-                item.update(metadata=metadata, done=True, status="review", manual=True,
+                item.update(metadata=metadata, draft=None, done=True, status="review", manual=True,
                             metadata_revision=job._next_metadata_revision(item))
     order = {str(p.resolve()): n for n, p in enumerate(files)}
     job.data["items"].sort(key=lambda i: order[i["source"]])
+    job.link_issues = _link_issues(job, links)
     job.save()
     return job
 

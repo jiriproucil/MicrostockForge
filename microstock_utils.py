@@ -22,6 +22,53 @@ IMAGE_EXTENSIONS = {
 } | RAW_EXTENSIONS
 
 
+def library_image_files(folder, extensions=IMAGE_EXTENSIONS, *, external_links=None):
+    folder = Path(folder).resolve()
+    sources = {}
+    for entry in folder.iterdir():
+        if entry.suffix.lower() not in extensions:
+            continue
+        source = entry
+        if entry.is_symlink():
+            try:
+                source = entry.resolve()
+            except (OSError, RuntimeError):
+                source = None
+            if source is None or source.parent != folder or not source.is_file():
+                if external_links is not None:
+                    external_links[entry] = source
+                continue
+        if source.is_file():
+            sources[str(source)] = source
+    return sorted(sources.values(), key=lambda p: p.name.casefold())
+
+
+def interruptible_request(stop_event, request, *args, **kwargs):
+    """Let the caller stop waiting for a submitted HTTP request."""
+    if stop_event is None:
+        return request(*args, **kwargs)
+    import threading
+    from concurrent.futures import Future
+
+    if stop_event.is_set():
+        raise InterruptedError("Stopped")
+    result = Future()
+
+    def send():
+        try:
+            result.set_result(request(*args, **kwargs))
+        except Exception as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=send, daemon=True).start()
+    while not result.done():
+        if stop_event.wait(0.15):
+            raise InterruptedError("Stopped")
+    if stop_event.is_set():
+        raise InterruptedError("Stopped")
+    return result.result()
+
+
 def release_accelerator_memory() -> None:
     """Collect released models before returning unused CUDA/MPS memory."""
     import gc
@@ -84,12 +131,45 @@ def publish_new_file(staged: Path, target: Path) -> None:
     staged.unlink()
 
 
+def upright_image(image):
+    """Respect decoder rotation, including HEIF files carrying only EXIF orientation."""
+    from PIL import ImageOps
+
+    if image.format == "HEIF" and image.info.get("original_orientation"):
+        # libheif applies container transforms. pillow-heif clears EXIF even
+        # when the file has no container rotation or mirror.
+        heif = getattr(image, "_heif_file", None)
+        if heif is not None:
+            frame = getattr(heif[image.tell()], "_c_image", None)
+            transforms = getattr(frame, "transformations", None)
+            if transforms is not None and not any(t[0] in ("irot", "imir") for t in transforms):
+                image.getexif()[274] = image.info["original_orientation"]
+    return ImageOps.exif_transpose(image)
+
+
+def metadata_preview(path, size=1024):
+    from PIL import Image
+
+    with Image.open(path) as source:
+        source.draft("RGB", (size, size))
+        image = upright_image(source)
+        image.thumbnail((size, size))
+        return profiled_rgb(image, to_srgb=True)
+
+
 def profiled_rgb(image, *, to_srgb=False):
     """Return RGB pixels with a matching ICC profile for JPEG encoding."""
     from io import BytesIO
     from PIL import ImageCms
 
     profile = image.info.get("icc_profile")
+    if image.mode in ("RGBA", "RGBa", "LA", "La", "PA") or "transparency" in image.info:
+        from PIL import Image
+
+        mode = "L" if image.mode in ("LA", "La", "L") else "RGB"
+        rgba = image.convert("LA").convert("RGBA") if image.mode == "La" else image.convert("RGBA")
+        image = Image.new(mode, rgba.size, "white")
+        image.paste(rgba.convert(mode), mask=rgba.getchannel("A"))
     if profile:
         try:
             source = ImageCms.ImageCmsProfile(BytesIO(profile))
@@ -102,6 +182,58 @@ def profiled_rgb(image, *, to_srgb=False):
     rgb = image.convert("RGB")
     rgb.info["icc_profile"] = profile
     return rgb
+
+
+MAX_JPEG_BYTES = 46 * 1024 * 1024
+
+
+class ImageLimitError(ValueError):
+    retryable = False
+
+
+JPEG_RESOLUTION = {"XResolution": "300/1", "YResolution": "300/1", "ResolutionUnit": "2"}
+
+
+def save_stock_jpeg(image, destination, *, icc_profile=None):
+    from PIL import Image
+
+    exif = Image.Exif()
+    exif[282], exif[283], exif[296] = 300, 300, 2
+    image.save(destination, "JPEG", quality=100, subsampling=0, dpi=(300, 300),
+               exif=exif, icc_profile=icc_profile or image.info.get("icc_profile"))
+
+
+def limit_jpeg_bytes(payload, limit):
+    """Fit a JPEG, including its metadata, before publishing it atomically."""
+    if not limit or len(payload) <= limit:
+        return payload
+    from io import BytesIO
+    from PIL import Image
+    import pyexiv2
+
+    overhead = 0
+    with Image.open(BytesIO(payload)) as pixels, pyexiv2.ImageData(payload) as metadata:
+        xmp = metadata.read_xmp()
+        resolution_xmp = {"Xmp.tiff." + key: value for key, value in JPEG_RESOLUTION.items()
+                          if "Xmp.tiff." + key in xmp}
+        for subsampling, qualities in ((0, range(99, 79, -1)), (2, range(95, 79, -1))):
+            for quality in qualities:
+                encoded = BytesIO()
+                pixels.save(encoded, "JPEG", quality=quality, subsampling=subsampling,
+                            dpi=(300, 300), icc_profile=pixels.info.get("icc_profile"))
+                if encoded.tell() + overhead > limit:
+                    continue
+                with pyexiv2.ImageData(encoded.getvalue()) as candidate:
+                    metadata.copy_to_another_image(candidate, icc=False)
+                    candidate.modify_exif({"Exif.Image." + key: value for key, value in JPEG_RESOLUTION.items()})
+                    if resolution_xmp:
+                        candidate.modify_xmp(resolution_xmp)
+                    result = candidate.get_bytes()
+                if len(result) <= limit:
+                    return result
+                overhead = max(0, len(result) - encoded.tell())
+    raise ImageLimitError("JPEG exceeds the size limit at quality 80. Reduce the scale or disable the size limit. / "
+                          "JPG překračuje limit i při kvalitě 80. Zmenšete zvětšení nebo vypněte limit velikosti.")
 
 
 def _image_data_factory(factory: Callable[[bytes], object] | None = None):
@@ -138,6 +270,7 @@ def write_embedded_metadata(
     exif_data: dict | None = None,
     iptc_data: dict | None = None,
     xmp_data: dict | None = None,
+    max_jpeg_bytes: int | None = None,
     image_data_factory: Callable[[bytes], object] | None = None,
 ) -> None:
     """Modify metadata in memory and atomically replace the original image.
@@ -160,6 +293,7 @@ def write_embedded_metadata(
     finally:
         _close_image_data(image)
 
+    updated_payload = limit_jpeg_bytes(updated_payload, max_jpeg_bytes)
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -227,7 +361,8 @@ def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
     if not isinstance(raw_data, str) or not raw_data.strip():
         return "Untitled", "", []
 
-    cleaned = raw_data.strip()
+    # Some templates supply the opening tag in the prompt, outside decoded output.
+    cleaned = raw_data.rsplit("</think>", 1)[-1].split("<think>", 1)[0].strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I)
 
@@ -270,6 +405,15 @@ def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
 # --- 2.2: API rate-limit helpers -------------------------------------------------
 
 
+def gemini_answer(data):
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = candidates[0].get("content", {}).get("parts") or []
+    return "".join(part["text"] for part in parts if isinstance(part, dict)
+                   and not part.get("thought") and isinstance(part.get("text"), str))
+
+
 def parse_retry_delay(response_text: str | None = None, headers=None, default: float = 20.0,
                       maximum: float = 300.0) -> float:
     """Return how many seconds to wait after an HTTP 429 response.
@@ -308,21 +452,26 @@ class RequestPacer:
 
         self.min_interval = max(0.0, float(min_interval))
         self._clock = clock or _time.monotonic
+        import threading
+        self._lock = threading.Lock()
         self._last: float | None = None
 
     def wait(self, stop_event=None, sleep: Callable[[float], object] | None = None) -> bool:
         import time as _time
 
-        if self._last is not None:
-            remaining = self.min_interval - (self._clock() - self._last)
-            if remaining > 0:
-                if stop_event is not None:
-                    if stop_event.wait(remaining):
-                        return False
-                else:
-                    (sleep or _time.sleep)(remaining)
-        self._last = self._clock()
-        return True
+        with self._lock:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            if self._last is not None:
+                remaining = self.min_interval - (self._clock() - self._last)
+                if remaining > 0:
+                    if stop_event is not None:
+                        if stop_event.wait(remaining):
+                            return False
+                    else:
+                        (sleep or _time.sleep)(remaining)
+            self._last = self._clock()
+            return True
 
 
 # --- 2.2: stock agency CSV export -----------------------------------------------

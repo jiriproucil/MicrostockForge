@@ -24,11 +24,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth python3-tk
-          python -m pip install customtkinter pillow 'numpy<2' requests filelock pyexiv2 'scikit-image==0.26.0'
+          python -m pip install customtkinter pillow pillow-heif 'numpy<2' requests filelock pyexiv2 'scikit-image==0.26.0'
       - name: Test helpers and capture actual interface
         run: |
           python -m unittest discover -s tests -v
-          xvfb-run -a -s "-screen 0 1600x1200x24" python scripts/check_studio.py --preview preview
+          for language in en cs; do
+            xvfb-run -a -s "-screen 0 1600x1200x24" python scripts/check_studio.py --language "$language" --preview preview
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: MicrostockForge-v${{ steps.version.outputs.app }}-screenshots

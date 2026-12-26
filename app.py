@@ -21,15 +21,16 @@ import tkinter as tk
 from tkinter import filedialog, ttk, messagebox 
 import customtkinter as ctk 
  
-from PIL import Image, ImageOps
+from PIL import Image
 from batch_queue import BatchQueue, clean_metadata
 from collections import deque
 from studio_ui import StudioWorkspace, StudioSidebar
 from version import APP_AUTHOR, APP_VERSION
 from queue import Empty, Queue 
 from microstock_utils import (
-    RAW_EXTENSIONS, IMAGE_EXTENSIONS,
-    RequestPacer,
+    RAW_EXTENSIONS, IMAGE_EXTENSIONS, MAX_JPEG_BYTES, JPEG_RESOLUTION, save_stock_jpeg,
+    interruptible_request, library_image_files, limit_jpeg_bytes, metadata_preview, upright_image,
+    RequestPacer, gemini_answer,
     blend_face_restoration,
     canonical_compute_engine,
     parse_metadata_response,
@@ -52,6 +53,7 @@ FAILED_FILE_RETRY_ROUNDS = 3        # extra passes over failed files at the end 
 FAILED_FILE_RETRY_PAUSE = 60        # seconds before each extra pass (per-minute quota resets)
 from offline_image_generator import (
     DEFAULT_MODEL,
+    DeviceUnavailableError,
     OfflineImageGenerator,
     recommended_dimensions,
     unique_output_path,
@@ -94,7 +96,7 @@ ACCENT_BLUE_HOVER = "#2563eb"
 SIDEBAR_BG = ("#f1f5f9", "#0f172a")
 CARD_BG = ("#ffffff", "#20262d")
 CARD_BORDER = ("#e2e8f0", "#37404b")
-MAX_JPEG_BYTES = 46 * 1024 * 1024
+
 DEFAULT_ONLINE_METADATA_PROFILE = f"Google Gemini | {DEFAULT_ONLINE_METADATA_MODEL}"
 
 TRANSLATIONS = {
@@ -164,7 +166,8 @@ TRANSLATIONS = {
         
         "settings_title": "AI Tools Configuration",
         "card_provider_settings_title": "Provider Settings",
-        "lbl_platform": "PLATFORM",
+        "lbl_platform": "API KEY PROVIDER",
+        "lbl_trend_provider": "STOCK IDEAS PROVIDER",
         "lbl_api_key": "API KEY",
         "placeholder_api_key": "Enter secret API key...",
         "placeholder_multiplier": "e.g. 2 or 2.5",
@@ -210,6 +213,9 @@ TRANSLATIONS = {
         "btn_generate_images": "GENERATE IMAGES",
         "btn_generating_images": "GENERATING...",
         "generation_ready": "Ready for image generation",
+        "generation_stopped": "Generation stopped",
+        "generation_finishing_online": "Stopping further images. Any submitted request may be billed. Its result will be saved.",
+        "generation_partial": "Generation stopped. Saved {}/{}. Last image: {}",
         "generation_first_download": "Offline models download once; online models use the selected provider API.",
         "generation_saved": "Saved: {}",
         "generation_error": "Image generation failed: {}",
@@ -218,6 +224,8 @@ TRANSLATIONS = {
         "status_metadata": "Metadata mode",
         "status_complete": "Complete mode",
         "status_trends": "AI market ideas",
+        "trends_invalid": "The response contained no usable ideas. Try generating again.",
+        "trends_failed": "Could not fetch ideas. Check the API key and model.",
         "status_generate": "Image generation",
         "status_settings": "Settings",
         "status_about": "About",
@@ -409,7 +417,8 @@ TRANSLATIONS = {
         
         "settings_title": "Konfigurace nástrojů AI",
         "card_provider_settings_title": "Nastavení poskytovatele",
-        "lbl_platform": "PLATFORMA",
+        "lbl_platform": "POSKYTOVATEL API KLÍČE",
+        "lbl_trend_provider": "POSKYTOVATEL PRO TRENDY",
         "lbl_api_key": "API KLÍČ",
         "placeholder_api_key": "Zadejte tajný API klíč...",
         "placeholder_multiplier": "např. 2 nebo 2.5",
@@ -455,6 +464,9 @@ TRANSLATIONS = {
         "btn_generate_images": "GENEROVAT OBRÁZKY",
         "btn_generating_images": "GENERUJI...",
         "generation_ready": "Připraveno ke generování obrázků",
+        "generation_stopped": "Generování zastaveno",
+        "generation_finishing_online": "Zastavuji další obrázky. Odeslaný požadavek může poskytovatel naúčtovat. Jeho výsledek uložím.",
+        "generation_partial": "Generování zastaveno. Uloženo {}/{}. Poslední obrázek: {}",
         "generation_first_download": "Offline model se stáhne jednou; online model používá API vybraného poskytovatele.",
         "generation_saved": "Uloženo: {}",
         "generation_error": "Generování obrázku selhalo: {}",
@@ -463,6 +475,8 @@ TRANSLATIONS = {
         "status_metadata": "Režim metadat",
         "status_complete": "Kompletní režim",
         "status_trends": "Nápady AI pro fotobanky",
+        "trends_invalid": "Odpověď neobsahovala použitelné nápady. Zkuste generování znovu.",
+        "trends_failed": "Nepodařilo se načíst nápady. Zkontrolujte API klíč a model.",
         "status_generate": "Generování obrázků",
         "status_settings": "Nastavení",
         "status_about": "O programu",
@@ -712,7 +726,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.stability_api_key = ctk.StringVar(value="")
  
         self.ai_provider = ctk.StringVar(value="Google Gemini") 
-        self.model_name = ctk.StringVar(value=DEFAULT_ONLINE_METADATA_MODEL) 
+        self.model_name = ctk.StringVar(value=DEFAULT_ONLINE_METADATA_MODEL)
+        self.trend_profiles = {}
+        self.trend_custom_model = ctk.StringVar(value="")
+        self.trend_custom_model.trace_add("write", self.save_config)
  
         self.custom_model_name = ctk.StringVar(value="") 
         self.custom_model_name.trace_add("write", self.save_config) 
@@ -801,8 +818,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.processing = False 
         self.stop_event = threading.Event()
         self.gemini_pacer = RequestPacer(GEMINI_MIN_REQUEST_INTERVAL)
-        self.running_trends = False 
+        self.running_trends = False
+        self.trends_stop = threading.Event()
+        self.trends_message = "trends_empty_hint"
         self.generating_images = False
+        self.generation_stop = threading.Event()
         self.image_generator = None
         self.offline_metadata_generator = None
         self.generated_preview_image = None
@@ -839,7 +859,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.bind("<Configure>", self._on_window_configure) 
  
         self.update_ui_language()
-        self.apply_provider_ui()
+        self.show_provider_key(self.key_provider.get())
         self.update_complete_model_lists()
         self.update_image_generation_models()
         self.language.trace_add("write", self.on_language_change)
@@ -874,11 +894,13 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), 
         ) 
         self.lbl_platform.pack(anchor="w", pady=(0, 4)) 
+        self.active_trend_provider = self.ai_provider.get()
+        self.key_provider = ctk.StringVar(value=self.active_trend_provider)
         self.dropdown_provider = ctk.CTkOptionMenu( 
             self.plat_sub_frame, 
             values=["Google Gemini", "OpenAI ChatGPT"], 
-            variable=self.ai_provider, 
-            command=self.on_provider_change, 
+            variable=self.key_provider,
+            command=self.show_provider_key,
             height=35, 
         ) 
         self.dropdown_provider.pack(fill="x") 
@@ -908,6 +930,13 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.model_card = CardFrame(self.settings_frame, title="Model Configuration")
         self.model_card.pack(fill="x", pady=(0, 15))
 
+        self.lbl_trend_provider = ctk.CTkLabel(self.model_card.content,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
+        self.lbl_trend_provider.pack(anchor="w", pady=(0, 4))
+        self.trend_provider_menu = ctk.CTkOptionMenu(
+            self.model_card.content, values=["Google Gemini", "OpenAI ChatGPT"],
+            variable=self.ai_provider, command=self.on_provider_change, height=35)
+        self.trend_provider_menu.pack(fill="x", pady=(0, 10))
         self.lbl_model = ctk.CTkLabel( 
             self.model_card.content, 
             text="MODEL", 
@@ -933,7 +962,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.lbl_custom_model.pack(anchor="w", pady=(5, 4)) 
         self.entry_custom_model = ctk.CTkEntry( 
             self.custom_model_frame, 
-            textvariable=self.custom_model_name, 
+            textvariable=self.trend_custom_model,
             placeholder_text="Enter exact identifier (e.g. gemini-3.5-flash-lite)", 
             height=35, 
         ) 
@@ -1096,7 +1125,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             fg_color="#27ae60", 
             hover_color="#229954",
             text_color="white",
-            command=self.export_photo_trends_to_txt, 
+            command=self.export_photo_trends_to_txt, state="disabled",
         ) 
         self.photo_export_btn.grid(row=3, column=0, sticky="ew") 
 
@@ -1419,28 +1448,19 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             if width > 50:
                 label.configure(wraplength=width)
 
-    def on_provider_change(self, choice): 
-        if choice == "Google Gemini": 
-            self.model_name.set(DEFAULT_ONLINE_METADATA_MODEL) 
-            self.entry_key.configure(textvariable=self.google_api_key)
-        else: 
-            self.model_name.set(next(iter(ONLINE_METADATA_MODELS["OpenAI"].values()))) 
-            self.entry_key.configure(textvariable=self.openai_api_key)
-        self.update_model_dropdown_list() 
-        self.save_config() 
- 
-    def apply_provider_ui(self):
-        """Show the key and model controls for the saved provider.
+    def show_provider_key(self, choice):
+        variable = self.google_api_key if choice == "Google Gemini" else self.openai_api_key
+        self.entry_key.configure(textvariable=variable)
 
-        Unlike on_provider_change(), this keeps the saved model: that method
-        resets the model to the provider default and is meant for the user
-        switching provider, not for application start-up.
-        """
-        if self.ai_provider.get() == "Google Gemini":
-            self.entry_key.configure(textvariable=self.google_api_key)
-        else:
-            self.entry_key.configure(textvariable=self.openai_api_key)
+    def on_provider_change(self, choice):
+        self.trend_profiles[self.active_trend_provider] = {
+            "model": self.model_name.get(), "custom": self.trend_custom_model.get()}
+        self.active_trend_provider = choice
+        saved = self.trend_profiles.get(choice, {})
+        self.model_name.set(saved.get("model", ""))
         self.update_model_dropdown_list()
+        self.trend_custom_model.set(saved.get("custom", ""))
+        self.save_config()
 
     def on_model_change(self, choice): 
         if choice in ["Custom model...", "Vlastní model..."]: 
@@ -1576,7 +1596,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
  
     def select_page(self, page_id): 
         if self.generating_images and page_id != "generate_images":
-            return
+            if not (self.generation_stop.is_set() and self.active_generation_mode == "Online"):
+                return
         if (self.processing or self.review_exporting or self.workspace.loading) and page_id != "workspace":
             return
         if page_id in ("1", "2", "3"):
@@ -1664,8 +1685,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             messagebox.showerror("Invalid settings", str(exc))
             return
 
+        options["api_key"] = self._provider_key(options["provider"])
+        self.active_generation_mode = options["mode"]
         self.generating_images = True
-        self.image_generate_button.configure(state="disabled", text=self.t("btn_generating_images"))
+        self.generation_stop.clear()
+        self.image_generate_button.configure(command=self.stop_image_generation, text=self.t("btn_stop"))
         self.image_generation_progress.set(0)
         self.image_generation_status.configure(text=self.t("btn_generating_images"))
         threading.Thread(
@@ -1674,24 +1698,36 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             daemon=True,
         ).start()
 
+    def stop_image_generation(self):
+        self.generation_stop.set()
+        self.image_generate_button.configure(state="disabled", text=self.t("btn_stopping"))
+        self.image_generation_status.configure(text=self.t(
+            "generation_finishing_online" if self.active_generation_mode == "Online" else "btn_stopping"))
+        self.workspace.controls()
+
     def _image_generation_worker(self, options):
+        saved = []
+        error = None
         try:
             def report(value, path):
+                saved.append(Path(path))
                 def update():
                     self.image_generation_progress.set(value)
-                    self.image_generation_status.configure(text=self.t("generation_saved").format(path))
+                    if not self.generation_stop.is_set():
+                        self.image_generation_status.configure(text=self.t("generation_saved").format(path))
                     self._show_generated_preview(path)
                 self.run_on_ui(update)
 
             mode = options.pop("mode")
             provider = options.pop("provider")
+            api_key = options.pop("api_key")
             if mode == "Offline":
                 if self.image_generator is None:
                     self.image_generator = OfflineImageGenerator(logger=self.log)
                 options["model_source"] = OFFLINE_IMAGE_MODELS.get(
                     options["model_source"], options["model_source"]
                 )
-                paths = self.image_generator.generate(progress=report, **options)
+                self.image_generator.generate(progress=report, stop_event=self.generation_stop, **options)
             else:
                 model_choice = options["model_source"]
                 output_dir = options["output_dir"]
@@ -1706,32 +1742,39 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         f"   [i] {width}x{height} ({exact_ratio}) is not offered by the online "
                         f"providers; using the nearest ratio {aspect_ratio}."
                     )
-                paths = []
                 for index in range(1, options["count"] + 1):
+                    if self.generation_stop.is_set():
+                        break
+                    # The provider may bill an accepted synchronous request. Keep its result.
                     image = generate_online_image(
                         provider=provider,
-                        model_choice=model_choice,
-                        api_key=self._provider_key(provider),
+                        model_choice=model_choice, api_key=api_key,
                         prompt=prompt,
                         aspect_ratio=aspect_ratio,
                     )
                     target = unique_output_path(output_dir, prompt, index)
-                    image.save(target, "JPEG", quality=100, subsampling=0, dpi=(300, 300))
-                    paths.append(target)
+                    save_stock_jpeg(image, target)
                     report(index / options["count"], target)
-            if paths:
-                self.log(f"[OK] Generated {len(paths)} image(s) in {Path(paths[0]).parent}")
         except Exception as exc:
-            message = self.t("generation_error").format(exc)
-            self.log(f"[!] {message}")
-            self.run_on_ui(lambda message=message: self.image_generation_status.configure(text=message))
+            if not (isinstance(exc, InterruptedError) and self.generation_stop.is_set()):
+                error = self.t("generation_error").format(exc)
         finally:
-            self.generating_images = False
-            self.run_on_ui(
-                lambda: self.image_generate_button.configure(
-                    state="normal", text=self.t("btn_generate_images")
-                )
-            )
+            def finish():
+                self.generating_images = False
+                self.workspace.controls()
+                self.image_generate_button.configure(state="normal", command=self.start_image_generation,
+                                                     text=self.t("btn_generate_images"))
+                if error:
+                    self.image_generation_status.configure(text=error)
+                    self.log(f"[!] {error}")
+                elif self.generation_stop.is_set():
+                    status = (self.t("generation_partial").format(len(saved), options["count"], saved[-1])
+                              if saved else self.t("generation_stopped"))
+                    self.image_generation_status.configure(text=status)
+                    self.log(status)
+                if saved:
+                    self.log(f"[OK] {len(saved)}/{options['count']} · {saved[-1].parent}")
+            self.run_on_ui(finish)
 
     def _show_generated_preview(self, path):
         try:
@@ -1800,7 +1843,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 except (ValueError, ZeroDivisionError): 
                     pass 
  
-            if self.processing and not getattr(self, "running_trends", False): 
+            if self.processing:
                 self.log(f"   {cleaned}") 
 
     def t(self, key):
@@ -1829,6 +1872,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.sett_title.configure(text=t["settings_title"])
         self.settings_card.update_title_and_subtitle(t["card_provider_settings_title"])
         self.lbl_platform.configure(text=t["lbl_platform"])
+        self.lbl_trend_provider.configure(text=t["lbl_trend_provider"])
         self.lbl_key.configure(text=t["lbl_api_key"])
         self.entry_key.configure(placeholder_text=t["placeholder_api_key"])
 
@@ -1858,7 +1902,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         
         self.tree.heading("platform", text=t["tree_col_platform"])
         self.tree.heading("phrase", text=t["tree_col_phrase"])
-        self.trends_empty_hint.configure(text=t["trends_empty_hint"])
+        self.trends_empty_hint.configure(text=t[self.trends_message])
 
         # 6. Offline text-to-image view
         self.image_generation_title.configure(text=t["generate_title"])
@@ -1879,7 +1923,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.image_offline_checkbox.configure(text=t["offline_only"])
         self.image_output_button.configure(text=t["btn_browse"])
         self.image_generate_button.configure(
-            text=t["btn_generating_images"] if self.generating_images else t["btn_generate_images"]
+            text=(t["btn_stopping"] if self.generation_stop.is_set() else t["btn_stop"])
+            if self.generating_images else t["btn_generate_images"]
         )
         if not self.generating_images:
             self.image_generation_status.configure(text=t["generation_ready"])
@@ -1965,6 +2010,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             apply("stability_api_key", self.stability_api_key, "")
             apply("model_name", self.model_name, DEFAULT_ONLINE_METADATA_MODEL)
             apply("custom_model_name", self.custom_model_name, "")
+            profiles = data.get("trend_profiles")
+            self.trend_profiles = {
+                key: value for key, value in profiles.items()
+                if isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
+            } if isinstance(profiles, dict) else {}
+            apply("trend_custom_model", self.trend_custom_model, self.custom_model_name.get())
             folder_candidate = data.get("selected_folder", "")
             if isinstance(folder_candidate, str) and folder_candidate and os.path.isdir(folder_candidate):
                 self.selected_folder.set(folder_candidate)
@@ -2016,6 +2067,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "openai_api_key": self.openai_api_key.get(),
             "stability_api_key": self.stability_api_key.get(),
             "model_name": self.model_name.get(),
+            "trend_profiles": dict(self.trend_profiles),
+            "trend_custom_model": self.trend_custom_model.get(),
             "custom_model_name": self.custom_model_name.get(),
             "selected_folder": self.selected_folder.get(),
             "compute_engine": self.compute_engine.get(),
@@ -2065,10 +2118,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
 
     def collect_image_files(self, folder):
         try:
-            return sorted(
-                p for p in Path(folder).iterdir()
-                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
-            )
+            return library_image_files(folder)
         except OSError as ex:
             self.log(f"[!] Cannot read folder: {ex}")
             return [] 
@@ -2183,6 +2233,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             else:
                 target_device = "cpu"
         elif selected_engine == "CUDA (Nvidia GPU)":
+            if not torch.cuda.is_available():
+                raise RuntimeError("CUDA is unavailable. Select Auto or CPU. / CUDA není dostupná. Zvolte Auto nebo CPU.")
             target_device = "cuda"
             use_half = True
         elif selected_engine == "MPS (Apple)":
@@ -2405,6 +2457,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         steps=25,
                         guidance_scale=7.0,
                         count=1,
+                        stop_event=self.stop_event,
                     )
                 else:
                     create_provider, create_label = self._split_profile(create_model)
@@ -2419,7 +2472,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         prompt=prompt,
                     )
                     target = unique_output_path(folder, prompt)
-                    image.save(target, "JPEG", quality=100, subsampling=0, dpi=(300, 300))
+                    save_stock_jpeg(image, target)
                     created = [target]
                     self.log(f"   [OK] Created: {target}")
                 creation_finished = True
@@ -2433,7 +2486,10 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     batch.data["creation"] = "done"
                     batch.save()
             except Exception as exc:
-                self.log(f"[!] Image creation failed: {exc}")
+                if isinstance(exc, InterruptedError) and self.stop_event.is_set():
+                    self.log(self.t("generation_stopped"))
+                else:
+                    self.log(f"[!] Image creation failed: {exc}")
                 if batch is not None:
                     # Registration/checkpoint failures must not regenerate a saved image.
                     # The recovery UI can adopt existing images from a running batch.
@@ -2497,6 +2553,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         def mark_failed(state, error):
             # A row that is being regenerated keeps its previous result and only
             # reports why the new attempt failed.
+            if not getattr(error, "retryable", True) or isinstance(error, Image.DecompressionBombError):
+                state["blocked"] = True
             checkpoint(state, status=state.get("_restore") or "failed", error=str(error))
 
         def checkpoint(state, **changes):
@@ -2541,6 +2599,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 ready["upscale_profile"] = upscale_profile
             checkpoint(state, **ready)
 
+        offline_device_error = None
+
         def process_one(state):
             if state["done"] or state.get("blocked") or state["output"] is None or self.stop_event.is_set():
                 return
@@ -2552,6 +2612,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 return
 
             if use_metadata: 
+                if offline_device_error is not None:
+                    mark_failed(state, DeviceUnavailableError(offline_device_error))
+                    return
                 checkpoint(state, status="metadata", error="")
                 self.log(self.t("log_gen_tags").format(provider)) 
                 if metadata_mode == "Offline":
@@ -2584,6 +2647,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             checkpoint(state, done=True, status="review" if use_metadata else "done", error="")
 
         def run_pass(pending, round_label=""):
+            nonlocal offline_device_error
             # Finish image preparation for the batch before loading a vision model.
             # This avoids both simultaneous models and reloading them per image.
             to_prepare = [st for st in pending if st["output"] is None and not st.get("blocked")]
@@ -2608,6 +2672,11 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         prepare_one(state, upsampler, face_enhancer)
                         if not use_metadata:
                             checkpoint(state, done=True, status="done", error="")
+                    except InterruptedError:
+                        if not self.stop_event.is_set():
+                            raise
+                        checkpoint(state, status=idle_status(state), error="")
+                        break
                     except Exception as exc:
                         mark_failed(state, exc)
                         self.log(f"[!] Error processing file {state['source'].name}: {exc}")
@@ -2636,6 +2705,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         checkpoint(state, status=idle_status(state), error="")
                     else:
                         mark_failed(state, loop_ex)
+                        if isinstance(loop_ex, DeviceUnavailableError):
+                            offline_device_error = str(loop_ex)
                         self.log(f"[!] Error processing file {state['source'].name}: {loop_ex}")
                     release_accelerator_memory()
 
@@ -2728,21 +2799,23 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         if output_path is not None and new_jpg_path.exists():
             raise FileExistsError(f"Output already exists: {new_jpg_path}")
 
+        copy_jpeg = not use_upscale and file_path.suffix.lower() in {".jpg", ".jpeg"}
         exif_data, iptc_data, xmp_data = None, None, None
-        try:
-            exif_data, iptc_data, xmp_data = read_embedded_metadata(file_path)
-        except (OSError, RuntimeError) as metadata_error:
-            self.log(f"   [!] Original metadata could not be read: {metadata_error}")
+        if not copy_jpeg:
+            try:
+                exif_data, iptc_data, xmp_data = read_embedded_metadata(file_path)
+            except (OSError, RuntimeError) as metadata_error:
+                self.log(f"   [!] Original metadata could not be read: {metadata_error}")
 
         with tempfile.NamedTemporaryFile(dir=new_jpg_path.parent, suffix=".tmp", delete=False) as stream:
             temp_jpg_path = Path(stream.name)
         try:
             # Metadata-only mode preserves JPEG pixels exactly instead of recompressing them.
-            if not use_upscale and file_path.suffix.lower() in {".jpg", ".jpeg"}:
+            if copy_jpeg:
                 shutil.copy2(file_path, temp_jpg_path)
             else:
                 with self.load_image_path(file_path) as img:
-                    img_rgb = profiled_rgb(img, to_srgb=bool(online_upscale_options))
+                    img_rgb = profiled_rgb(upright_image(img), to_srgb=bool(online_upscale_options))
                     if use_upscale:
                         if online_upscale_options:
                             self.log(f"   [Online] Upscaling via Stability AI ({online_upscale_options['model']})...")
@@ -2750,6 +2823,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                                 img_rgb,
                                 api_key=online_upscale_options["api_key"],
                                 model_choice=online_upscale_options["model"],
+                                stop_event=self.stop_event,
                             )
                         else:
                             self.log(
@@ -2823,39 +2897,30 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                         img_final = img_rgb
 
                     profile = img_final.info.get("icc_profile") or img_rgb.info.get("icc_profile")
-                    img_final.save(temp_jpg_path, "JPEG", quality=100, subsampling=0, icc_profile=profile)
+                    save_stock_jpeg(img_final, temp_jpg_path, icc_profile=profile)
+                    width, height = img_final.size
+                    for tags, prefix in ((exif_data, "Exif.Image."), (xmp_data, "Xmp.tiff.")):
+                        if tags:
+                            for key, value in (("Orientation", 1), ("ImageWidth", width), ("ImageLength", height),
+                                               *JPEG_RESOLUTION.items()):
+                                if prefix + key in tags:
+                                    tags[prefix + key] = str(value)
+                    for tags, prefix in ((exif_data, "Exif.Photo."), (xmp_data, "Xmp.exif.")):
+                        if tags:
+                            for key, value in (("PixelXDimension", width), ("PixelYDimension", height)):
+                                if prefix + key in tags:
+                                    tags[prefix + key] = str(value)
+
+            if not copy_jpeg:
+                try:
+                    write_embedded_metadata(temp_jpg_path, exif_data=exif_data,
+                                            iptc_data=iptc_data, xmp_data=xmp_data)
+                except (OSError, RuntimeError) as metadata_error:
+                    self.log(f"   [!] Original metadata could not be copied: {metadata_error}")
 
             if limit_file_size and temp_jpg_path.stat().st_size > MAX_JPEG_BYTES:
-                self.log("   [!] Output exceeds 46 MB. Optimizing JPEG quality...")
-                with Image.open(temp_jpg_path) as oversized:
-                    compression_source = profiled_rgb(oversized)
-                profile = compression_source.info.get("icc_profile")
-                optimized = False
-                for quality in range(99, 79, -1):
-                    compression_source.save(
-                        temp_jpg_path, "JPEG", quality=quality, subsampling=0, icc_profile=profile
-                    )
-                    if temp_jpg_path.stat().st_size <= MAX_JPEG_BYTES:
-                        optimized = True
-                        break
-                if not optimized:
-                    for quality in range(95, 79, -1):
-                        compression_source.save(temp_jpg_path, "JPEG", quality=quality, icc_profile=profile)
-                        if temp_jpg_path.stat().st_size <= MAX_JPEG_BYTES:
-                            optimized = True
-                            break
-                if not optimized:
-                    self.log("   [!] Output remains above 46 MB at quality 80.")
-
-            try:
-                write_embedded_metadata(
-                    temp_jpg_path,
-                    exif_data=exif_data,
-                    iptc_data=iptc_data,
-                    xmp_data=xmp_data,
-                )
-            except (OSError, RuntimeError) as metadata_error:
-                self.log(f"   [!] Original metadata could not be copied: {metadata_error}")
+                self.log("   [!] Optimizing JPEG quality to fit the 46 MB limit including metadata.")
+                temp_jpg_path.write_bytes(limit_jpeg_bytes(temp_jpg_path.read_bytes(), MAX_JPEG_BYTES))
 
             while True:
                 try:
@@ -2873,17 +2938,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                 temp_jpg_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            self.log(f"   [!] Failed to load or process image file: {load_error}")
+            if not (isinstance(load_error, InterruptedError) and self.stop_event.is_set()):
+                self.log(f"   [!] Failed to load or process image file: {load_error}")
             raise
  
     def gui_analyze_image_core(self, image_path, provider, api_key, model): 
         try: 
-            with Image.open(image_path) as img:
-                img_rgb = profiled_rgb(ImageOps.exif_transpose(img), to_srgb=True)
-                img_rgb.thumbnail((1024, 1024)) 
+            with metadata_preview(image_path) as img_rgb:
                 buffer = io.BytesIO() 
                 img_rgb.save(buffer, format="JPEG", quality=85) 
                 img_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8") 
+        except Image.DecompressionBombError:
+            raise
         except Exception as ex: 
             self.log( 
                 f"   [!] Image processing for API transmission failed: {ex}" 
@@ -2925,15 +2991,9 @@ class FinalStockAIEnhancerApp(ctk.CTk):
                     response = requests.post(endpoint, headers=gemini_headers, json=payload, timeout=40) 
                     if response.status_code == 200: 
                         data = response.json() 
-                        candidates = data.get("candidates") or [] 
-                        if candidates: 
-                            parts = candidates[0].get("content", {}).get("parts") or [] 
-                            text_parts = [
-                                part["text"] for part in parts
-                                if isinstance(part, dict) and part.get("text")
-                            ]
-                            if text_parts:
-                                return "\n".join(text_parts)
+                        answer = gemini_answer(data)
+                        if answer:
+                            return answer
                         self.log("   [!] Gemini returned an empty response.") 
                         return None 
                     
@@ -3070,8 +3130,8 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.run_on_ui(finish)
 
     def start_photo_trends_thread(self): 
-        if self.processing: 
-            return 
+        if self.running_trends:
+            return
         provider = self.ai_provider.get()
         api_key = self._provider_key(provider)
         if not api_key: 
@@ -3080,10 +3140,18 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             ) 
             return 
  
-        self.processing = True 
-        self.running_trends = True 
-        self.set_status("Scanning trends..." if self.language.get() == "English" else "Skenuji trendy...", ("#d5e3f7", "#1a2f4a")) 
-        self.run_on_ui(lambda: self.photo_start_btn.configure(state="disabled", text=self.t("btn_working"))) 
+        model = self.model_name.get()
+        if model in ("Custom model...", "Vlastní model..."):
+            model = self.trend_custom_model.get().strip()
+            if not model:
+                messagebox.showerror("MicrostockForge", self.t("msg_error_custom_model"))
+                return
+        self.running_trends = True
+        self.trends_stop.clear()
+        self.trends_message = "btn_working"
+        self.trends_empty_hint.configure(text=self.t(self.trends_message))
+        self.photo_start_btn.configure(state="disabled", text=self.t("btn_working"))
+        self.photo_export_btn.configure(state="disabled")
         self.set_photo_progress(0.1) 
  
         def _clear_table(): 
@@ -3093,11 +3161,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         self.run_on_ui(_clear_table) 
  
         options = {
-            "api_key": api_key,
-            "model": self.model_name.get(),
-            "custom_model": self.custom_model_name.get().strip(),
-            "provider": self.ai_provider.get(),
-            "language": self.language.get(),
+            "api_key": api_key, "model": model, "provider": provider,
         }
         threading.Thread(
             target=self.photo_trends_worker, args=(options,), daemon=True
@@ -3107,20 +3171,6 @@ class FinalStockAIEnhancerApp(ctk.CTk):
         api_key = options["api_key"]
         final_model = options["model"]
         provider = options["provider"]
-        language = options["language"]
-        if final_model in ["Custom model...", "Vlastní model..."]: 
-            final_model = options["custom_model"]
-            if not final_model: 
-                self.run_on_ui(lambda: messagebox.showerror(
-                    "Error" if language == "English" else "Chyba",
-                    self.t("msg_error_custom_model")
-                ))
-                self.processing = False
-                self.running_trends = False
-                self.run_on_ui(lambda: self.photo_start_btn.configure(state="normal", text=self.t("btn_scan_market")))
-                self.set_status(self.t("status_trends"), ("#d5e3f7", "#1a2f4a"))
-                return
-
         prompt = (
             "You are a professional microstock ideation assistant. Generate commercially relevant "
             "visual topics and search phrases suitable for portfolio planning. These suggestions are "
@@ -3137,99 +3187,61 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             "]" 
         ) 
  
-        if provider == "Google Gemini": 
+        gemini = provider == "Google Gemini"
+        if gemini:
             endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{final_model}:generateContent"
-            # Send the key in a header: a key in the URL ends up in error messages and logs.
-            gemini_headers = {"x-goog-api-key": api_key} 
-            payload = {"contents": [{"parts": [{"text": prompt}]}]} 
-        else: 
-            endpoint = "https://api.openai.com/v1/chat/completions" 
- 
-        json_data = "" 
-        success = False 
- 
-        for attempt in range(3): 
-            try: 
-                self.set_photo_progress(0.3 + (attempt * 0.1)) 
-                if provider == "Google Gemini": 
-                    response = requests.post(endpoint, headers=gemini_headers, json=payload, timeout=60) 
-                    if response.status_code == 200: 
-                        data = response.json() 
-                        candidates = data.get("candidates") or [] 
-                        if candidates: 
-                            parts = candidates[0].get("content", {}).get("parts") or [] 
-                            if parts and "text" in parts[0]: 
-                                json_data = parts[0]["text"] 
-                                success = True 
-                                break 
-                    else: 
-                        self.log(f"[!] Trends API error {response.status_code}: {response.text[:200]}") 
-                else: 
-                    headers = { 
-                        "Authorization": f"Bearer {api_key}", 
-                        "Content-Type": "application/json", 
-                    } 
-                    openai_payload = { 
-                        "model": final_model, 
-                        "messages": [{"role": "user", "content": prompt}], 
-                        "temperature": 0.2, 
-                    } 
-                    response = requests.post( 
-                        endpoint, headers=headers, json=openai_payload, timeout=60 
-                    ) 
-                    if response.status_code == 200: 
-                        data = response.json() 
-                        choices = data.get("choices") or [] 
-                        if choices: 
-                            content = choices[0].get("message", {}).get("content") 
-                            if content: 
-                                json_data = content 
-                                success = True 
-                                break 
-                    else: 
-                        self.log(f"[!] Trends API error {response.status_code}: {response.text[:200]}") 
-                time.sleep(3) 
-            except (requests.RequestException, KeyError, IndexError, ValueError) as ex: 
-                self.log(f"[!] Trends request failed (attempt {attempt + 1}/3): {ex}") 
-                time.sleep(3) 
- 
-        def _populate_table():
-            try:
-                if success and json_data:
-                    self.set_photo_progress(0.8)
-                    rows = parse_trend_rows(json_data)
-                    if rows:
-                        self.trends_empty_hint.grid_remove()
-                        for platform, phrase in rows:
-                            self.tree.insert("", "end", values=(platform, phrase))
-                    else:
-                        self.tree.insert(
-                            "",
-                            "end",
-                            values=(
-                                "Data error" if self.language.get() == "English" else "Chyba dat",
-                                "AI sent invalid format. Try scanning the market again." if self.language.get() == "English" else "AI vrátila neplatný formát. Zkuste skenovat znovu.",
-                            ),
-                        )
-                elif not success:
-                    self.tree.insert(
-                        "",
-                        "end",
-                        values=(
-                            "API error" if self.language.get() == "English" else "Chyba API",
-                            "Could not fetch trends. Check API key and model." if self.language.get() == "English" else "Nepodařilo se načíst trendy. Zkontrolujte API klíč a model.",
-                        ),
-                    )
-            finally:
-                # Always unlock the interface, even if filling the table failed.
-                self.set_photo_progress(1.0)
-                self.processing = False
-                self.running_trends = False
-                self.photo_start_btn.configure(state="normal", text=self.t("btn_scan_market"))
-                self.set_status(self.t("status_trends"), ("#d5e3f7", "#1a2f4a"))
+            headers = {"x-goog-api-key": api_key}
+            payload = {"contents": [{"parts": [{"text": prompt}]}],
+                       "generationConfig": {"responseMimeType": "application/json"}}
+        else:
+            endpoint = "https://api.openai.com/v1/chat/completions"
+            headers = {"Authorization": f"Bearer {api_key}"}
+            payload = {"model": final_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}
 
-        self.run_on_ui(_populate_table) 
- 
+        rows = []
+        message = "trends_failed"
+        for attempt in range(3):
+            delay = 3
+            try:
+                self.set_photo_progress(0.3 + attempt * 0.1)
+                if gemini and not self.gemini_pacer.wait(self.trends_stop):
+                    return
+                response = interruptible_request(self.trends_stop, requests.post, endpoint,
+                                                headers=headers, json=payload, timeout=60)
+                if response.status_code == 200:
+                    data = response.json()
+                    if gemini:
+                        answer = gemini_answer(data)
+                    else:
+                        choices = data.get("choices") or []
+                        answer = choices[0].get("message", {}).get("content") if choices else ""
+                    rows = parse_trend_rows(answer)
+                    message = "trends_invalid"
+                    break
+                self.log(f"[!] Trends API error {response.status_code}: {response.text[:200]}")
+                if response.status_code == 429:
+                    delay = parse_retry_delay(response.text, response.headers)
+            except InterruptedError:
+                return
+            except (requests.RequestException, KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+                self.log(f"[!] Trends request failed ({attempt + 1}/3): {exc}")
+            if attempt < 2 and self.trends_stop.wait(delay):
+                return
+
+        def finish():
+            self.running_trends = False
+            self.set_photo_progress(1)
+            self.photo_start_btn.configure(state="normal", text=self.t("btn_scan_market"))
+            self.photo_export_btn.configure(state="normal" if rows else "disabled")
+            if rows:
+                self.trends_empty_hint.grid_remove()
+                for platform, phrase in rows:
+                    self.tree.insert("", "end", values=(platform, phrase))
+            else:
+                self.trends_message = message
+                self.trends_empty_hint.configure(text=self.t(message))
+        self.run_on_ui(finish)
+
     def export_photo_trends_to_txt(self): 
         items = self.tree.get_children() 
         if not items: 

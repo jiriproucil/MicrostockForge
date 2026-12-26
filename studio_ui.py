@@ -11,7 +11,7 @@ from filelock import FileLock, Timeout
 
 from ai_backends import OFFLINE_IMAGE_MODELS, OFFLINE_METADATA_MODELS, ONLINE_UPSCALE_MODELS
 from gallery_ui import ThumbnailGallery
-from studio_library import edit_fields, open_library
+from studio_library import edit_fields, import_link_copy, open_library
 from version import APP_VERSION
 
 
@@ -91,7 +91,10 @@ class StudioWorkspace(ctk.CTkFrame):
         self.loading = False
         self.lock = None
         self.rows = {}
+        self.link_issues = []
         self.edit_ids = ()
+        self.selection_position = (None, None)
+        self.applied_search = ""
         self.baseline = ("", "", "")
         self.action = "2"
         self.advanced = False
@@ -198,6 +201,9 @@ class StudioWorkspace(ctk.CTkFrame):
         self.stop = self.btn(bottom, "Zastavit", "Stop", app.request_stop, width=77)
         self.stop.grid(row=0, column=4)
         self.stop.grid_remove()
+        self.links_btn = button(bottom, "", self.show_link_recovery, width=100)
+        self.links_btn.grid(row=0, column=5, padx=(5, 0))
+        self.links_btn.grid_remove()
         self.progress = ctk.CTkProgressBar(bottom, height=3, progress_color=ACCENT)
         self.progress.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(5, 0))
         self.progress.grid_remove()
@@ -244,7 +250,7 @@ class StudioWorkspace(ctk.CTkFrame):
         if self.app.selected_folder.get():
             self.open_folder(self.app.selected_folder.get())
 
-    def open_folder(self, folder):
+    def open_folder(self, folder, link_import=None):
         if self.busy or not self.settle_edits():
             return
         from microstock_utils import IMAGE_EXTENSIONS
@@ -261,6 +267,9 @@ class StudioWorkspace(ctk.CTkFrame):
                     lock_path.parent.mkdir(exist_ok=True)
                     lock.acquire(timeout=0)
                 job = open_library(folder, IMAGE_EXTENSIONS)
+                if link_import is not None:
+                    import_link_copy(job, *link_import)
+                    job = open_library(folder, IMAGE_EXTENSIONS)
             except Exception as exc:
                 if not same and lock.is_locked:
                     lock.release()
@@ -277,6 +286,7 @@ class StudioWorkspace(ctk.CTkFrame):
                     old_lock.release()
                 self.lock = lock
                 self.app.batch_queue = job
+                self.link_issues = job.link_issues
                 self.app.selected_folder.set(str(Path(folder).resolve()))
                 self.loading = False
                 self.edit_ids = ()
@@ -293,6 +303,59 @@ class StudioWorkspace(ctk.CTkFrame):
             self.app.run_on_ui(loaded)
         threading.Thread(target=scan, daemon=True).start()
 
+    def show_link_recovery(self):
+        if self.busy or not self.link_issues or not self.settle_edits():
+            return
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(self.tr("Externí odkazy v knihovně", "External library links"))
+        dialog.transient(self.app)
+        dialog.geometry("600x430")
+        label(dialog, self.tr("Vyberte odkaz. Do knihovny se uloží kopie fotky a její uložená metadata.",
+                              "Select a link to import a photo copy and recover its saved metadata."),
+              wraplength=550).pack(anchor="w", padx=16, pady=12)
+        choices = tk.Listbox(dialog, exportselection=False, bg=INSET, fg=WHITE, selectbackground="#465361")
+        choices.pack(fill="both", expand=True, padx=16)
+        for alias, origin, record in self.link_issues:
+            choices.insert("end", str(alias or origin))
+        detail = label(dialog, wraplength=550, justify="left")
+        detail.pack(fill="x", padx=16, pady=8)
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.pack(fill="x", padx=16, pady=(0, 14))
+
+        def selected():
+            return self.link_issues[choices.curselection()[0]]
+
+        def recover(replace=False):
+            issue = selected()
+            replacement = filedialog.askopenfilename(parent=dialog) if replace else None
+            if replace and not replacement:
+                return
+            dialog.destroy()
+            self.open_folder(self.app.selected_folder.get(), (issue, replacement))
+
+        copy_btn = button(actions, self.tr("Importovat kopii", "Import copy"), recover, True)
+        copy_btn.pack(side="left")
+        button(actions, self.tr("Vybrat náhradní fotku…", "Choose replacement photo…"),
+               lambda: recover(True)).pack(side="left", padx=8)
+
+        def describe(_event=None):
+            if not choices.curselection():
+                return
+            _, origin, record = selected()
+            fields = ((record or {}).get("draft") or (record or {}).get("metadata") or {})
+            try:
+                available = origin.is_file()
+            except OSError:
+                available = False
+            detail.configure(text="\n".join(filter(None, (str(origin), fields.get("title"),
+                fields.get("description"), ", ".join(fields.get("keywords") or [])))))
+            copy_btn.configure(state="normal" if available else "disabled")
+
+        choices.bind("<<ListboxSelect>>", describe)
+        choices.selection_set(0)
+        describe()
+        dialog.grab_set()
+
     def error(self, message):
         messagebox.showerror("MicrostockForge v3", str(message), parent=self.app)
 
@@ -305,9 +368,6 @@ class StudioWorkspace(ctk.CTkFrame):
 
     def apply_filter(self):
         if self.busy:
-            return
-        # Keep an unsaved editor attached to its selection while search changes.
-        if self.dirty and not self.settle_edits():
             return
         query = self.search.get().strip().casefold()
         visible = []
@@ -326,6 +386,14 @@ class StudioWorkspace(ctk.CTkFrame):
                 continue
             visible.append(ident)
         keep = set(visible)
+        if self.dirty and not keep.issuperset(self.edit_ids):
+            if not self.settle_edits():
+                # A write trace on this variable does not recurse during its own callback.
+                self.search.set(self.applied_search)
+                return
+            # Saving can change which images match the active search.
+            return self.apply_filter()
+        self.applied_search = self.search.get()
         for ident in self.tree.get_children():
             if ident not in keep:
                 self.tree.delete(ident)
@@ -348,6 +416,12 @@ class StudioWorkspace(ctk.CTkFrame):
         folder = Path(job.data["folder"]) if job else None
         self.heading.configure(text=(folder.name or str(folder)) if folder else self.tr("Knihovna", "Library"))
         self.path_label.configure(text=str(folder) if folder else self.tr("Fotografie a metadata", "Photos and metadata"))
+        if self.link_issues:
+            self.links_btn.configure(text=self.tr(f"Externí odkazy ({len(self.link_issues)})",
+                                                  f"External links ({len(self.link_issues)})"))
+            self.links_btn.grid()
+        else:
+            self.links_btn.grid_remove()
         self.apply_filter()
 
     def update_empty(self):
@@ -397,6 +471,7 @@ class StudioWorkspace(ctk.CTkFrame):
             return
         if ids != self.edit_ids or force:
             if not self.settle_edits():
+                self.tree.anchor_id, self.tree.focused_id = self.selection_position
                 self.tree.selection_set(self.edit_ids)
                 return
             self.edit_ids = ids
@@ -407,6 +482,11 @@ class StudioWorkspace(ctk.CTkFrame):
                 common.append(", ".join(value) if isinstance(value, list) else value or "")
             self.clear_fields(common)
             self.show_preview()
+        if ids and self.tree.anchor_id not in self.tree.rows:
+            self.tree.anchor_id = ids[0]
+        if ids and self.tree.focused_id not in self.tree.rows:
+            self.tree.focused_id = ids[-1]
+        self.selection_position = (self.tree.anchor_id, self.tree.focused_id)
         self.edit_context.configure(text=(Path(self.rows[ids[0]]["source"]).name if len(ids) == 1 else
             self.tr(f"{len(ids)} souborů · uloží se jen změněná pole", f"{len(ids)} files · only changed fields are saved")
             if ids else self.tr("Vyberte fotografii v knihovně.", "Select a photo in the library.")))
@@ -483,6 +563,7 @@ class StudioWorkspace(ctk.CTkFrame):
         self.tools_btn.configure(state=state(not busy and self.app.batch_queue is not None))
         self.export_btn.configure(state=state(not busy and selected))
         self.reload_btn.configure(state=state(not busy and self.app.batch_queue is not None))
+        self.links_btn.configure(state=state(not busy))
         self.all_btn.configure(state=state(not busy and bool(self.rows)))
         self.save_btn.configure(state=state(not busy and selected))
         self.app.sidebar.open.configure(state=state(not busy))
@@ -637,13 +718,16 @@ class StudioWorkspace(ctk.CTkFrame):
             self.error(self.tr(f"Chybí název nebo klíčová slova u {len(missing)} vybraných souborů.",
                                f"{len(missing)} selected files need a title or keywords."))
             return
+        from microstock_utils import MAX_JPEG_BYTES
+        limit_size = self.app.limit_file_size.get()
         self.app.review_exporting = True
         self.controls()
         self.notice.configure(text=self.tr("Exportuji JPG a CSV…", "Exporting JPG and CSV…"))
         def worker():
             try:
                 paths = job.export(ids, lambda source, target: self.app.gui_process_image_ai(
-                    source, False, None, None, output_path=target))
+                    source, False, None, None, limit_file_size=limit_size, output_path=target),
+                    max_jpeg_bytes=MAX_JPEG_BYTES if limit_size else None)
                 count = len(ids) - len(job.export_errors)
                 detail = "\n".join(str(p) for p in paths)
                 if job.export_errors:
@@ -695,11 +779,12 @@ class StudioWorkspace(ctk.CTkFrame):
         self.notice.configure(text=status)
 
     def close_app(self):
-        if self.busy or self.app.running_trends:
+        if self.busy:
             messagebox.showinfo("MicrostockForge v3", self.tr("Před zavřením dokončete nebo zastavte zpracování.",
                                 "Finish or stop processing before closing."), parent=self.app)
             return
         if self.settle_edits():
+            self.app.trends_stop.set()
             if self.lock is not None:
                 self.lock.release()
             self.app.destroy()
