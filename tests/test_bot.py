@@ -91,8 +91,54 @@ class BotTests(unittest.TestCase):
         repeat = self.bot("edit", "--apply", items=[{**reference(exported), **fields}])
         self.assertEqual(repeat["changed"], 0)
         self.assertEqual(repeat["items"][0]["status"], "exported")
+        repeated_words = dict(reference(exported), keywords=["řeka", " ŘEKA ", "voda"])
+        self.assertEqual(self.bot("edit", "--apply", items=[repeated_words])["changed"], 0)
         self.bot("edit", "--apply", "--replace", items=[dict(reference(exported), keywords=", ;")], ok=False)
         self.assertEqual(workspace.read_bytes(), before)
+
+    @patch("studio_library.embedded_fields", return_value={})
+    def test_change_to_export_invalidates_plan_and_preserves_foreign_file(self, _read):
+        job = open_library(self.folder, {".jpg"})
+        edit_fields(job, [job.data["items"][0]["id"]], {"title": "River", "keywords": "water"})
+        with patch("batch_queue.write_embedded_metadata"):
+            job.export()
+        row, = job.data["items"]
+        jpeg = Path(row["output"])
+        exported, = bot.run(["list", str(self.folder), "--filter", "exported"])["items"]
+        plan = self.folder / "selection.json"
+        plan.write_text(json.dumps({"items": [reference(exported)]}), encoding="utf-8")
+        before = job.path.read_bytes()
+        stamp = jpeg.stat().st_mtime_ns
+        foreign = jpeg.read_bytes()[:-1] + b"X"
+        jpeg.write_bytes(foreign)
+        os.utime(jpeg, ns=(stamp, stamp))
+        self.assertEqual(bot.run(["list", str(self.folder), "--filter", "exported"])["total"], 0)
+        ready, = bot.run(["list", str(self.folder), "--filter", "ready"])["items"]
+        self.assertNotEqual(ready["revision"], exported["revision"])
+        for flags in ([], ["--apply"]):
+            with self.assertRaisesRegex(ValueError, "stale revision"):
+                bot.run(["export", str(self.folder), str(plan), *flags])
+        self.assertEqual(job.path.read_bytes(), before)
+        plan.write_text(json.dumps({"items": [reference(ready)]}), encoding="utf-8")
+        with patch("batch_queue.write_embedded_metadata"):
+            result = bot.run(["export", str(self.folder), str(plan), "--apply"])
+        self.assertNotEqual(Path(result["outputs"][0]["jpeg"]), jpeg)
+        self.assertEqual(jpeg.read_bytes(), foreign)
+
+    @patch("studio_library.embedded_fields", return_value={})
+    def test_unreadable_export_is_an_issue_until_it_can_be_verified(self, _read):
+        job = open_library(self.folder, {".jpg"})
+        edit_fields(job, [job.data["items"][0]["id"]], {"title": "River", "keywords": "water"})
+        with patch("batch_queue.write_embedded_metadata"):
+            job.export()
+        before = job.path.read_bytes()
+        with patch("batch_queue.source_signature", side_effect=PermissionError("locked")):
+            row, = bot.run(["list", str(self.folder), "--filter", "issues"])["items"]
+            self.assertEqual(row["issue"], "output_read_failed")
+            self.assertFalse(row["ready"])
+            self.assertEqual(bot.run(["list", str(self.folder), "--filter", "exported"])["total"], 0)
+        self.assertEqual(bot.run(["list", str(self.folder), "--filter", "exported"])["total"], 1)
+        self.assertEqual(job.path.read_bytes(), before)
 
     def test_replace_requires_a_fresh_revision_even_with_explicit_permission(self):
         job = open_library(self.folder, {".jpg"})

@@ -233,7 +233,7 @@ def write_embedded_metadata(image_path, *, exif_data=None, iptc_data=None,
                     if (actual if isinstance(actual, list) else [actual]) != expected:
                         raise ValueError(f"{tag} · Chyba ověření klíčových slov. / Keyword verification failed.")
         if before_replace is not None:
-            before_replace(target)
+            before_replace(target, staged)
         os.replace(staged, target)
 
 

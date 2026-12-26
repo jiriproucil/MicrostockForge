@@ -67,9 +67,16 @@ def _safe_output(path, folder):
         return False
 
 
+def _clear_output_error(row):
+    if row.pop("output_error", None) == row.get("error"):
+        row["error"] = ""
+
+
 def _detach_output(row, *, clear_preparation=False):
     """Keep the text and remember if a missing upscale needs an explicit rebuild."""
     row.update(output=None, output_sha256=None)
+    row.pop("pending_output_sha256", None)
+    _clear_output_error(row)
     if clear_preparation or not row.get("preparation"):
         row.update(target=None, preparation=None, preparation_sha256=None,
                    preparation_kind=None, preparation_profile=None)
@@ -79,11 +86,37 @@ def _detach_output(row, *, clear_preparation=False):
         row.update(done=False, status="draft" if row.get("draft") else "pending")
 
 
+def _reconcile_output(row):
+    """Recognize either side of an interrupted metadata write, or baseline legacy JPEGs."""
+    try:
+        digest = source_signature(row["output"])["source_sha256"]
+    except FileNotFoundError:
+        _detach_output(row)
+    except OSError as exc:
+        row["error"] = row["output_error"] = str(exc)
+    else:
+        _clear_output_error(row)
+        pending = row.pop("pending_output_sha256", None)
+        if not row.get("output_sha256") or digest in (pending, row["output_sha256"]):
+            row["output_sha256"] = digest
+        else:
+            _detach_output(row)
+            row["error"] = "JPEG changed outside the app. / JPEG se změnil mimo aplikaci."
+
+
 def _profile_key(profile):
     # The old five-field online profile included two irrelevant offline controls.
     if isinstance(profile, (list, tuple)) and len(profile) == 5 and profile[0] == "Online":
         return profile[0], profile[1], profile[4]
     return profile
+
+
+def output_issue(item):
+    if item.get("output_error"):
+        return "output_read_failed"
+    if item.get("output_kind") == "upscaled" and not item.get("output"):
+        return "missing_upscale"
+    return None
 
 
 def export_skip_reason(item):
@@ -97,12 +130,8 @@ def export_skip_reason(item):
     return None
 
 
-def clean_metadata(title, description, keywords):
-    title, description = str(title).strip(), str(description).strip()
-    if not title or len(title) > 70:
-        raise ValueError("Title must contain 1–70 characters. / Název musí mít 1–70 znaků.")
-    if len(description) > 250:
-        raise ValueError("Description: maximum 250 characters. / Popis: nejvýše 250 znaků.")
+def clean_keywords(keywords):
+    """Keep the first spelling and the original order, including for drafts."""
     if isinstance(keywords, str):
         keywords = re.split(r"[,;\n]+", keywords)
     result, seen = [], set()
@@ -111,6 +140,16 @@ def clean_metadata(title, description, keywords):
         if word and word.casefold() not in seen:
             result.append(word)
             seen.add(word.casefold())
+    return result
+
+
+def clean_metadata(title, description, keywords):
+    title, description = str(title).strip(), str(description).strip()
+    if not title or len(title) > 70:
+        raise ValueError("Title must contain 1–70 characters. / Název musí mít 1–70 znaků.")
+    if len(description) > 250:
+        raise ValueError("Description: maximum 250 characters. / Popis: nejvýše 250 znaků.")
+    result = clean_keywords(keywords)
     if not 1 <= len(result) <= 50:
         raise ValueError("Use 1–50 distinct keywords. / Použijte 1–50 různých klíčových slov.")
     return {"title": title, "description": description, "keywords": result}
@@ -256,15 +295,14 @@ class BatchQueue:
                 if not row.get("manual"):
                     row["metadata"] = None
         if path.name == "workspace.json":
-            # 3.0.3 could mark the previous successful upscale unfinished
-            # while attempting another profile. Both export inputs still exist.
             for row in data["items"]:
-                if row.get("output") and not row.get("output_sha256"):
-                    # Establish a baseline for unambiguous outputs produced before hashes existed.
-                    try:
-                        row["output_sha256"] = source_signature(row["output"])["source_sha256"]
-                    except OSError as exc:
-                        row["error"] = str(exc)
+                # Check existing outputs during library scans. Routine queue
+                # loads check just the selected photos later in states/export.
+                if row.get("output") and (recover_external_sources or row.get("pending_output_sha256")
+                                          or not row.get("output_sha256")):
+                    _reconcile_output(row)
+                # 3.0.3 could mark the previous successful upscale unfinished
+                # while attempting another profile. Both export inputs still exist.
                 if (not row["done"] and row.get("metadata") and not row.get("draft")
                         and row.get("output_kind") == "upscaled" and row.get("upscale_profile")
                         and row.get("output") and Path(row["output"]).is_file()):
@@ -527,6 +565,16 @@ class BatchQueue:
                         item["output_sha256"] = self._check_output(item, Path(item["output"]))
                     except (FileNotFoundError, ImageChangedError):
                         _detach_output(item)
+                    except OSError as exc:
+                        # A locked output is still owned by this row. Skip it for
+                        # this run without invalidating the last successful export.
+                        item["error"] = item["output_error"] = str(exc)
+                        state = copy.deepcopy(item)
+                        state.update(source=Path(item["source"]), done=False, blocked=True, status="failed")
+                        result.append(state)
+                        continue
+                    else:
+                        _clear_output_error(item)
                 if require_upscale and item.get("output") and Path(item["output"]).is_file():
                     kind = item.get("output_kind")
                     changed_profile = (upscale_profile is not None
@@ -631,6 +679,19 @@ class BatchQueue:
         if not item.get("output") or not Path(item["output"]).is_file():
             self.prepare_output(item, prepare or self._copy_jpg)
 
+    def _checkpoint_metadata(self, item, target, staged):
+        if self.path.name == "workspace.json":
+            item.pop("pending_output_sha256", None)
+            digest = source_signature(staged)["source_sha256"]
+            if digest != item["output_sha256"]:
+                # Save the expected replacement before publication, not at the
+                # end of a potentially long multi-photo CSV export.
+                item["pending_output_sha256"] = digest
+                if item["done"]:
+                    item["status"] = "review"
+                self.save()
+        self._check_output(item, target)
+
     def export(self, selected=None, prepare=None, *, max_jpeg_bytes=None):
         """Write reviewed metadata to every finished JPG and publish CSV for the rows that succeeded.
 
@@ -682,12 +743,21 @@ class BatchQueue:
                     # Previously prepared JPEGs may still have CMYK pixels.
                     write_embedded_metadata(target, max_jpeg_bytes=max_jpeg_bytes, prepare_copy=write_rgb_jpeg_copy,
                                             iptc_charset=item.get("iptc_charset"),
-                                            before_replace=lambda path: self._check_output(item, path),
+                                            before_replace=lambda path, staged: self._checkpoint_metadata(item, path, staged),
                                             **stock_tags(title, description, keywords))
-                    item["output_sha256"] = source_signature(target)["source_sha256"]
+                    if self.path.name == "workspace.json":
+                        item["output_sha256"] = item.pop("pending_output_sha256", item["output_sha256"])
+                        if self._check_output(item, target) != item["output_sha256"]:
+                            raise ImageChangedError("JPEG changed during export. / JPEG se při exportu změnil.")
+                        _clear_output_error(item)
+                    else:
+                        item["output_sha256"] = source_signature(target)["source_sha256"]
                     records.append({"filename": str(target), **metadata})
                     exported.append(item)
                 except Exception as exc:
+                    if (item.get("pending_output_sha256") and item.get("output")
+                            and _safe_output(item["output"], Path(self.data["folder"]))):
+                        _reconcile_output(item)
                     item["error"] = str(exc)
                     if isinstance(exc, AmbiguousIPTCError):
                         item["ambiguous_iptc"] = True

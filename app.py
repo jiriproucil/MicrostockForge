@@ -2520,7 +2520,12 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             states = batch.states(selected, require_upscale=use_upscale, upscale_profile=upscale_profile)
             if options.get("_workspace"):
                 for state in states:
+                    if use_metadata and (state.get("ambiguous_iptc") or state.get("inspection_error")):
+                        # Failed imports may still contain the user's original
+                        # text. Resolve them before ordering new metadata.
+                        state.update(blocked=True, done=False)
                     if state.get("blocked"):
+                        self.log(f"[!] {state['source'].name}: {state['error']}")
                         continue
                     if use_metadata and not state.get("metadata"):
                         state["done"] = False
@@ -2775,7 +2780,7 @@ class FinalStockAIEnhancerApp(ctk.CTk):
             # even when a later retry cannot initialize its processing models.
             self.log(f"[!] Processing failed: {public_error(exc)}")
             for state in states:
-                if not state["done"]:
+                if not state["done"] and not state.get("blocked"):
                     mark_failed(state, exc)
 
         succeeded = sum(st["done"] for st in states)

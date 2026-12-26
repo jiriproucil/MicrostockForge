@@ -61,6 +61,14 @@ class MetadataParserTests(unittest.TestCase):
         self.assertEqual(description, "Neon street")
         self.assertEqual(keywords, ["city", "night", "neon"])
 
+    def test_empty_label_does_not_consume_the_following_field(self):
+        for raw in ("Title:\nKeywords: forest, fox", "Title:  Description: Fox Keywords: fox",
+                    "Subtitle: Not a title Keywords: fox"):
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_metadata_response(raw), ("", "", []))
+        raw = "Title: Valley\nDescription:\nKeywords: - sun, sun, sky"
+        self.assertEqual(parse_metadata_response(raw), ("Valley", "", ["sun", "sky"]))
+
 
 class EmbeddedMetadataTests(unittest.TestCase):
     def test_roundtrip_and_atomic_failure_in_unicode_folder(self):

@@ -333,7 +333,8 @@ def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
         elif isinstance(raw_keywords, list) and all(isinstance(item, str) for item in raw_keywords):
             keywords = raw_keywords
     else:
-        field_pattern = r"{label}:\s*(.*?)(?=\s+(?:Title|Description|Keywords):|\Z)"
+        # Leave whitespace after an empty field for the next label's boundary.
+        field_pattern = r"(?<!\S){label}:(.*?)(?=\s+(?:Title|Description|Keywords):|\Z)"
 
         def field(label: str, default: str = "") -> str:
             match = re.search(field_pattern.format(label=re.escape(label)), cleaned, re.I | re.S)
@@ -346,7 +347,7 @@ def parse_metadata_response(raw_data: str) -> tuple[str, str, list[str]]:
     unique_keywords: list[str] = []
     seen: set[str] = set()
     for keyword in keywords:
-        normalized = keyword.strip().strip("-•")
+        normalized = keyword.strip().strip("-•").strip()
         key = normalized.casefold()
         if normalized and key not in seen:
             unique_keywords.append(normalized)
@@ -513,11 +514,11 @@ def _trend_rows_from_items(items) -> list[tuple[str, str]]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        phrase = str(item.get("phrase") or item.get("keyword") or "").strip()
-        if not phrase:
+        phrase = item.get("phrase") or item.get("keyword")
+        platform = item.get("platform") or item.get("agency") or ""
+        if not isinstance(phrase, str) or not phrase.strip() or not isinstance(platform, str):
             continue
-        platform = str(item.get("platform") or item.get("agency") or "").strip()
-        rows.append((platform, phrase))
+        rows.append((platform.strip(), phrase.strip()))
     return rows
 
 

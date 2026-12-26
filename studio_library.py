@@ -6,7 +6,7 @@ from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 
-from batch_queue import BatchQueue, clean_metadata, fingerprint, same_source, source_signature
+from batch_queue import BatchQueue, clean_keywords, clean_metadata, fingerprint, same_source, source_signature
 from embedded_metadata import AmbiguousIPTCError
 from microstock_utils import IMAGE_EXTENSIONS, library_image_files, publish_new_file, read_embedded_metadata
 from version import APP_VERSION
@@ -195,13 +195,31 @@ def _inspect_fields(job, item):
                     metadata_revision=job._next_metadata_revision(item))
 
 
+def workspace_path(folder):
+    """Resolve the selected library, keeping its state and lock inside that folder."""
+    if not folder:
+        raise ValueError("Vyberte složku fotografií. / Expected a photo folder.")
+    folder = Path(folder).resolve(strict=True)
+    if not folder.is_dir():
+        raise ValueError("Vyberte složku fotografií. / Expected a photo folder.")
+    workspace = folder / ".microstockforge-v3"
+    path = workspace / "workspace.json"
+    lock = path.with_suffix(".lock")
+    for candidate in (workspace, lock, path):
+        if candidate.is_symlink() or candidate.resolve() != candidate:
+            raise ValueError(f"Přesměrovaná cesta knihovny / Redirected workspace path: {candidate.name}")
+    if lock.exists() and lock.stat().st_nlink > 1:
+        raise ValueError("Neplatný zámek knihovny. / Invalid workspace lock.")
+    return path
+
+
 def open_library(folder, extensions, *, iptc_choice=None, persist=True):
     """Scan and reconcile the folder. New IDs are provisional until saved."""
-    folder = Path(folder).resolve()
+    path = workspace_path(folder)
+    folder = path.parent.parent
     links = {}
     scan_errors = []
     files = library_image_files(folder, extensions, external_links=links, scan_errors=scan_errors)
-    path = folder / ".microstockforge-v3" / "workspace.json"
     if path.exists():
         job = BatchQueue.load(path, recover_external_sources=True)
     else:
@@ -210,7 +228,6 @@ def open_library(folder, extensions, *, iptc_choice=None, persist=True):
                                 "creation": "pending", "items": [], "exports": []})
     # A replaced source is a new photograph, even when the name is unchanged.
     originals = job.data["items"]
-    stored_names = {item["source"] for item in originals}
     current = {}
     job.scan_errors = scan_errors
     for photo in files:
@@ -220,32 +237,32 @@ def open_library(folder, extensions, *, iptc_choice=None, persist=True):
             # Keep previous revisions in inactive_items until we can verify
             # the bytes. A locked photo must not block other files or inherit edits.
             job.scan_errors.append((photo.name, str(exc)))
-    missing = defaultdict(set)
-    for source in stored_names - current.keys():
-        missing[source.casefold()].add(source)
-    added = defaultdict(list)
-    for source in current.keys() - stored_names:
-        added[source.casefold()].append(source)
-
-    retained = []
-    inactive = []
-    matched = set()
+    # Match exact names and content first. An archived revision may use the
+    # previous casing while a different photo already used the new spelling.
+    matched = {}
+    missing = defaultdict(list)
     for item in originals:
         source = item["source"]
         if source not in current:
-            key = source.casefold()
-            if len(missing[key]) == 1 and len(added[key]) == 1:
-                source = added[key][0]
-        if source in current and source not in matched and same_source(item, current[source]):
-            item.update(source=source, **current[source])
-            if item.pop("source_error", None) == item.get("error"):
-                item["error"] = ""
-            retained.append(item)
-            matched.add(source)
-        else:
-            inactive.append(item)
-    job.data["items"] = retained
-    job.data["inactive_items"] = inactive
+            missing[source.casefold()].append(item)
+        elif source not in matched and same_source(item, current[source]):
+            matched[source] = item
+    unmatched = defaultdict(list)
+    for source in current.keys() - matched.keys():
+        unmatched[source.casefold()].append(source)
+    for key, names in unmatched.items():
+        if len(names) == 1 and key in missing:
+            source, = names
+            candidates = [row for row in missing[key] if same_source(row, current[source])]
+            if len(candidates) == 1:
+                matched[source] = candidates[0]
+    for source, item in matched.items():
+        item.update(source=source, **current[source])
+        if item.pop("source_error", None) == item.get("error"):
+            item["error"] = ""
+    retained_ids = {row["id"] for row in matched.values()}
+    job.data["items"] = list(matched.values())
+    job.data["inactive_items"] = [row for row in originals if row["id"] not in retained_ids]
     job.add_files(current, signatures=current)
     if iptc_choice is not None:
         ident, charset = iptc_choice
@@ -284,8 +301,7 @@ def open_library(folder, extensions, *, iptc_choice=None, persist=True):
 
 def edit_fields(job, ids, changes):
     """Save only edited fields, including incomplete drafts, across the selection."""
-    with job.lock:
-        edit_many(job, {row["id"]: changes for row in job.data["items"] if row["id"] in ids})
+    edit_many(job, {ident: changes for ident in ids})
 
 
 def edit_many(job, changes_by_id, *, persist=True):
@@ -316,14 +332,8 @@ def edit_many(job, changes_by_id, *, persist=True):
                                  "Choose the IPTC encoding first.")
             fields = dict(item.get("draft") or item.get("metadata") or
                           {"title": "", "description": "", "keywords": []}, **changes)
-            if isinstance(fields["keywords"], str):
-                words = re.split(r"[,;\n]+", fields["keywords"])
-                seen = set()
-                fields["keywords"] = []
-                for word in map(str.strip, words):
-                    if word and word.casefold() not in seen:
-                        fields["keywords"].append(word)
-                        seen.add(word.casefold())
+            if "keywords" in changes:
+                fields["keywords"] = clean_keywords(fields["keywords"])
             if len(fields["title"]) > 70 or len(fields["description"]) > 250 or len(fields["keywords"]) > 50:
                 raise ValueError("Maximum 70 / 250 / 50")
             row = dict(item, error="", manual=True, shared_metadata=False, ambiguous_iptc=False,

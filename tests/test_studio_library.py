@@ -2,7 +2,8 @@ import tempfile
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -19,6 +20,77 @@ class StudioLibraryTests(unittest.TestCase):
 
     def open(self):
         return open_library(self.folder, {".jpg"})
+
+    def test_redirected_workspace_paths_are_rejected_before_opening_or_saving(self):
+        workspace = self.folder.resolve() / ".microstockforge-v3"
+        resolve = Path.resolve
+        for redirected in (workspace, workspace / "workspace.lock", workspace / "workspace.json"):
+            def redirect(path, *args, **kwargs):
+                return self.folder / "outside" if path == redirected else resolve(path, *args, **kwargs)
+
+            with self.subTest(path=redirected.name), patch.object(Path, "resolve", redirect), \
+                    self.assertRaisesRegex(ValueError, "Redirected workspace"):
+                self.open()
+            self.assertFalse(workspace.exists())
+
+    def test_desktop_rejects_shared_lock_and_keeps_previous_library(self):
+        from studio_ui import StudioWorkspace
+        workspace = self.folder.resolve() / ".microstockforge-v3"
+        workspace.mkdir()
+        lock_path = workspace / "workspace.lock"
+        lock_path.write_bytes(b"other file")
+        stat = Path.stat
+
+        def shared_lock(path, *args, **kwargs):
+            if path == lock_path and kwargs.get("follow_symlinks", True):
+                return SimpleNamespace(st_nlink=2)
+            return stat(path, *args, **kwargs)
+
+        old_lock = Mock()
+        app = SimpleNamespace(run_on_ui=lambda callback: callback())
+        ui = SimpleNamespace(app=app, lock=old_lock, busy=False, controls=Mock(), notice=Mock(),
+                             settle_edits=Mock(return_value=True), tr=lambda cs, en: en, error=Mock())
+        with patch.object(Path, "stat", shared_lock), patch("studio_ui.FileLock") as file_lock, \
+                patch("studio_ui.threading.Thread") as thread:
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            StudioWorkspace.open_folder(ui, self.folder)
+        file_lock.assert_not_called()
+        old_lock.release.assert_not_called()
+        self.assertIn("Invalid workspace lock", str(ui.error.call_args.args[0]))
+        self.assertFalse(ui.loading)
+        self.assertEqual(lock_path.read_bytes(), b"other file")
+        self.assertFalse((workspace / "workspace.json").exists())
+
+    @patch("studio_library.embedded_fields", return_value={})
+    def test_bulk_edit_with_a_stale_selection_saves_nothing(self, _read):
+        job = self.open()
+        before, saved = job.snapshot(), job.path.read_bytes()
+        with self.assertRaises(ValueError):
+            edit_fields(job, [job.data["items"][0]["id"], "gone"], {"title": "Partial"})
+        self.assertEqual(job.data, before)
+        self.assertEqual(job.path.read_bytes(), saved)
+
+    @patch("studio_library.embedded_fields", return_value={})
+    def test_case_rename_recovers_each_revision_when_its_photo_returns(self, _read):
+        original = self.path.read_bytes()
+        job = self.open()
+        first = job.data["items"][0]["id"]
+        edit_fields(job, [first], {"title": "Original draft"})
+        Image.new("RGB", (20, 30), "green").save(self.path)
+        replacement = self.path.read_bytes()
+        job = self.open()
+        second = job.data["items"][0]["id"]
+        edit_fields(job, [second], {"title": "Replacement", "keywords": "green"})
+        renamed = self.path.rename(self.path.with_suffix(".JPG"))
+        self.assertEqual(self.open().data["items"][0]["id"], second)
+        renamed.write_bytes(original)
+        row, = self.open().data["items"]
+        self.assertEqual(row["id"], first)
+        self.assertEqual(row["draft"]["title"], "Original draft")
+        renamed.write_bytes(replacement)
+        row, = self.open().data["items"]
+        self.assertEqual(row["id"], second)
+        self.assertEqual(row["metadata"]["title"], "Replacement")
 
     @patch("studio_library.embedded_fields", return_value={})
     def test_preview_scans_without_creating_or_resaving_a_workspace(self, _read):

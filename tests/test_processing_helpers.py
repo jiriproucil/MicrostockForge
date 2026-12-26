@@ -244,6 +244,11 @@ class TrendRowParsingTests(unittest.TestCase):
         raw = '[{"platform": "Adobe", "phrase": "ok"}, "text", 5, null, {"platform": "X"}, {"phrase": "no platform"}]'
         self.assertEqual(parse_trend_rows(raw), [("Adobe", "ok"), ("", "no platform")])
 
+    def test_trend_export_skips_structured_errors_and_non_text_fields(self):
+        raw = ('[{"platform":"Adobe","phrase":{"error":"quota"}}, {"phrase":true}, '
+               '{"platform":["unknown"],"phrase":"skip"}, {"agency":" Adobe ","keyword":" forest "}]')
+        self.assertEqual(parse_trend_rows(raw), [("Adobe", "forest")])
+
     def test_unusable_answers_give_no_rows(self):
         for raw in ("", "   ", None, "Sorry, I cannot do that.", "[1, 2, 3]", "{\"error\": \"quota\"}", 42):
             with self.subTest(raw=raw):

@@ -10,10 +10,10 @@ from PIL import Image
 from filelock import FileLock, Timeout
 
 from ai_backends import OFFLINE_IMAGE_MODELS, OFFLINE_METADATA_MODELS, ONLINE_UPSCALE_MODELS
-from batch_queue import export_skip_reason
+from batch_queue import export_skip_reason, output_issue
 from embedded_metadata import iptc_text
 from gallery_ui import ThumbnailGallery
-from studio_library import discard_link_issue, edit_fields, import_link_copy, open_library
+from studio_library import discard_link_issue, edit_fields, import_link_copy, open_library, workspace_path
 from version import APP_VERSION
 
 
@@ -83,6 +83,8 @@ class StudioWorkspace(ctk.CTkFrame):
                 "review": ("K exportu", "Ready to export"), "exported": ("Exportováno", "Exported"),
                 "preparing": ("Zpracovává se", "Processing"), "prepared": ("Připraveno", "Prepared"),
                 "metadata": ("Generují se metadata", "Generating metadata"), "failed": ("Chyba", "Failed"),
+                "missing_upscale": ("Zopakujte zvětšení", "Run upscale again"),
+                "output_read_failed": ("JPEG nelze přečíst", "Cannot read JPEG"),
                 "done": ("Zpracováno", "Processed")}
     actions = {"2": ("Generovat metadata", "Generate metadata"), "1": ("Zvětšit obrázky", "Upscale images"),
                "3": ("Kompletní proces", "Complete process")}
@@ -268,23 +270,26 @@ class StudioWorkspace(ctk.CTkFrame):
         self.notice.configure(text=self.tr("Načítám obrázky…", "Reading images…"))
         self.controls()
         old_lock = self.lock
-        lock_path = Path(folder).resolve() / ".microstockforge-v3" / "workspace.lock"
-        same = old_lock is not None and Path(old_lock.lock_file) == lock_path
+
         def scan():
-            lock = old_lock if same else FileLock(lock_path, thread_local=False)
+            lock = None
             try:
+                lock_path = workspace_path(folder).with_suffix(".lock")
+                library = lock_path.parent.parent
+                same = old_lock is not None and Path(old_lock.lock_file) == lock_path
+                lock = old_lock if same else FileLock(lock_path, thread_local=False)
                 if not same:
                     lock_path.parent.mkdir(exist_ok=True)
                     lock.acquire(timeout=0)
-                job = open_library(folder, IMAGE_EXTENSIONS, iptc_choice=iptc_choice)
+                job = open_library(library, IMAGE_EXTENSIONS, iptc_choice=iptc_choice)
                 if link_import is not None:
                     import_link_copy(job, *link_import)
-                    job = open_library(folder, IMAGE_EXTENSIONS)
+                    job = open_library(library, IMAGE_EXTENSIONS)
                 elif link_discard is not None:
                     discard_link_issue(job, link_discard)
-                    job = open_library(folder, IMAGE_EXTENSIONS)
+                    job = open_library(library, IMAGE_EXTENSIONS)
             except Exception as exc:
-                if not same and lock.is_locked:
+                if lock is not None and lock is not old_lock and lock.is_locked:
                     lock.release()
                 def failed(error=exc):
                     self.loading = False
@@ -300,7 +305,7 @@ class StudioWorkspace(ctk.CTkFrame):
                 self.lock = lock
                 self.app.batch_queue = job
                 self.link_issues = job.link_issues
-                self.app.selected_folder.set(str(Path(folder).resolve()))
+                self.app.selected_folder.set(str(library))
                 self.loading = False
                 self.edit_ids = ()
                 self.clear_fields()
@@ -429,6 +434,8 @@ class StudioWorkspace(ctk.CTkFrame):
             data = item.get("draft") or item.get("metadata") or {}
             if self.filter_id == 1 and item.get("metadata"):
                 continue
+            if self.filter_id in (2, 3) and output_issue(item):
+                continue
             if self.filter_id == 2 and (export_skip_reason(item) or item["status"] == "exported"):
                 continue
             if self.filter_id == 3 and item["status"] != "exported":
@@ -452,7 +459,8 @@ class StudioWorkspace(ctk.CTkFrame):
                 self.tree.delete(ident)
         for ident in visible:
             item = self.rows[ident]
-            status = self.tr(*self.statuses.get(item["status"], (item["status"], item["status"])))
+            key = output_issue(item) or item["status"]
+            status = self.tr(*self.statuses.get(key, (key, key)))
             vals = (Path(item["source"]).name, status, item.get("error", ""))
             if not self.tree.exists(ident):
                 self.tree.insert("", "end", iid=ident, values=vals)

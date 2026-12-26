@@ -472,6 +472,8 @@ def main():
                     window.select_page(page)
                     window.update()
                     assert window.current_page == page
+                author_label = "Author" if english else "Autor"
+                assert f"{author_label}: {app.APP_AUTHOR}" in window.lbl_app_info.cget("text")
                 window.select_page("settings")
                 assert window.lbl_trend_provider.cget("text") == ("STOCK IDEAS PROVIDER" if english else "POSKYTOVATEL PRO TRENDY")
                 assert window.lbl_platform.cget("text") == ("API KEY PROVIDER" if english else "POSKYTOVATEL API KLÍČE")

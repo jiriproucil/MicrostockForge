@@ -7,11 +7,11 @@ from pathlib import Path
 import re
 import sys
 
-from batch_queue import export_skip_reason
+from batch_queue import clean_keywords, export_skip_reason, output_issue
 from embedded_metadata import iptc_text
 from metadata_runtime import tool_command
 from microstock_utils import IMAGE_EXTENSIONS, MAX_JPEG_BYTES
-from studio_library import edit_many, open_library
+from studio_library import edit_many, open_library, workspace_path
 
 
 class Parser(argparse.ArgumentParser):
@@ -82,7 +82,7 @@ def read_plan(path, command):
                     raise ValueError(f"{name}: invalid or empty {key}.")
                 for text in values:
                     text.encode("utf-8")  # reject unpaired JSON surrogates before saving
-                entry[key] = [v.strip() for v in values] if key == "keywords" else value.strip()
+                entry[key] = clean_keywords(values) if key == "keywords" else value.strip()
         elif entry:
             raise ValueError(f"{name}: export accepts only file and revision.")
         selected[name] = revision, entry
@@ -92,24 +92,15 @@ def read_plan(path, command):
 @contextmanager
 def library(folder, write):
     """Only writes need the desktop's exclusive lock. Reads see the last atomic save."""
-    if not folder:
-        raise ValueError("Expected a photo folder.")
-    folder = Path(folder).resolve(strict=True)
-    if not folder.is_dir():
-        raise ValueError("Expected a photo folder.")
-    workspace = folder / ".microstockforge-v3"
-    lock = workspace / "workspace.lock"
-    for path in (workspace, lock, workspace / "workspace.json"):
-        if path.is_symlink() or path.resolve() != path:
-            raise ValueError(f"Redirected workspace path: {path.name}")
+    path = workspace_path(folder)
+    folder = path.parent.parent
+    lock = path.with_suffix(".lock")
     tool_command()  # Check the existing installation. Never run the installer.
     if not write:
         yield open_library(folder, IMAGE_EXTENSIONS, persist=False)
         return
     from filelock import FileLock, Timeout
-    workspace.mkdir(exist_ok=True)
-    if lock.exists() and lock.stat().st_nlink > 1:
-        raise ValueError("Invalid workspace lock.")
+    lock.parent.mkdir(exist_ok=True)
     try:
         with FileLock(lock, timeout=0):
             yield open_library(folder, IMAGE_EXTENSIONS, persist=False)
@@ -126,14 +117,12 @@ def revision(row):
 
 
 def describe(row):
-    issue = None
+    issue = output_issue(row)
     if row.get("ambiguous_iptc"):
         issue = "choose_iptc_encoding"
     elif row.get("inspection_error"):
         issue = "metadata_read_failed"
-    elif row.get("output_kind") == "upscaled" and not row.get("output"):
-        issue = "missing_upscale"
-    elif row.get("error"):
+    elif not issue and row.get("error"):
         issue = "see_studio_log"
     fields = row.get("draft") or row.get("metadata")
     words = fields.get("keywords", []) if fields else []
@@ -153,7 +142,7 @@ def list_photos(job, args):
         "missing": lambda p: not p["metadata"] and not p["issue"],
         "draft": lambda p: p["status"] == "draft",
         "ready": lambda p: p["ready"] and p["status"] != "exported",
-        "exported": lambda p: p["status"] == "exported",
+        "exported": lambda p: p["status"] == "exported" and p["issue"] != "output_read_failed",
         "issues": lambda p: p["issue"],
     }
     if args.filter:
@@ -170,7 +159,7 @@ def select(job, plan):
         row = by_name.get(name)
         if not row or revision(row) != expected:
             raise ValueError(f"{name}: missing photo or stale revision. Run list again.")
-        if row.get("ambiguous_iptc") or row.get("inspection_error"):
+        if row.get("ambiguous_iptc") or row.get("inspection_error") or row.get("output_error"):
             raise ValueError(f"{name}: {describe(row)['issue']}. Resolve in MicrostockForge first.")
         chosen.append((row, changes))
     return chosen
