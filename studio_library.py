@@ -3,6 +3,7 @@ import re
 import shutil
 import tempfile
 from collections import defaultdict
+from copy import deepcopy
 from pathlib import Path
 
 from batch_queue import BatchQueue, clean_metadata, fingerprint, same_source, source_signature
@@ -194,7 +195,8 @@ def _inspect_fields(job, item):
                     metadata_revision=job._next_metadata_revision(item))
 
 
-def open_library(folder, extensions, *, iptc_choice=None):
+def open_library(folder, extensions, *, iptc_choice=None, persist=True):
+    """Scan and reconcile the folder. New IDs are provisional until saved."""
     folder = Path(folder).resolve()
     links = {}
     scan_errors = []
@@ -275,19 +277,40 @@ def open_library(folder, extensions, *, iptc_choice=None):
     order = {source: n for n, source in enumerate(current)}
     job.data["items"].sort(key=lambda i: order[i["source"]])
     job.link_issues = _link_issues(job, links)
-    job.save()
+    if persist:
+        job.save()
     return job
 
 
 def edit_fields(job, ids, changes):
     """Save only edited fields, including incomplete drafts, across the selection."""
     with job.lock:
+        edit_many(job, {row["id"]: changes for row in job.data["items"] if row["id"] in ids})
+
+
+def edit_many(job, changes_by_id, *, persist=True):
+    """Validate all partial edits together and return edited rows in library order.
+
+    With persist=False the result is a detached preview. Otherwise save once.
+    """
+    with job.lock:
         originals = job.data["items"]
+        if changes_by_id.keys() - {row["id"] for row in originals}:
+            raise ValueError("Fotografie už není v knihovně. / Photo no longer in the library.")
         updated = []
+        edited = []
         for item in originals:
-            if item["id"] not in ids:
+            if item["id"] not in changes_by_id:
                 updated.append(item)
                 continue
+            changes = changes_by_id[item["id"]]
+            if not isinstance(changes, dict) or changes.keys() - {"title", "description", "keywords"}:
+                raise ValueError("Neplatná pole metadat. / Invalid metadata fields.")
+            words = changes.get("keywords", [])
+            if (not all(isinstance(changes.get(key, ""), str) for key in ("title", "description"))
+                    or not isinstance(words, (str, list, tuple))
+                    or (not isinstance(words, str) and any(not isinstance(word, str) for word in words))):
+                raise ValueError("Neplatné hodnoty metadat. / Invalid metadata values.")
             if item.get("ambiguous_iptc"):
                 raise ValueError(f"{Path(item['source']).name} · Nejdřív zvolte kódování IPTC. / "
                                  "Choose the IPTC encoding first.")
@@ -312,9 +335,13 @@ def edit_fields(job, ids, changes):
             else:
                 row.update(metadata=None, draft=fields, done=False, status="draft")
             updated.append(row)
+            edited.append(row)
+        if not persist:
+            return deepcopy(edited)
         job.data["items"] = updated
         try:
             job.save()
         except Exception:
             job.data["items"] = originals
             raise
+        return edited

@@ -179,12 +179,25 @@ def can_copy_rgb_jpeg(path):
         return image.format == "JPEG" and image.mode == "RGB"
 
 
+def _open_export_image(source):
+    if Path(source).suffix.lower() not in RAW_EXTENSIONS:
+        return open_stock_image(source)
+    # Match the GUI's full RAW conversion, even if Pillow can read a TIFF preview.
+    from PIL import Image
+    try:
+        import rawpy
+    except ImportError as exc:
+        raise RuntimeError("RAW export requires rawpy. / Pro export RAW je potřeba rawpy.") from exc
+    with rawpy.imread(str(source)) as raw:
+        return Image.fromarray(raw.postprocess(use_camera_wb=True))
+
+
 def write_rgb_jpeg_copy(source, destination):
     import shutil
     if can_copy_rgb_jpeg(source):
         shutil.copyfile(source, destination)
     else:
-        with open_stock_image(source) as image:
+        with _open_export_image(source) as image:
             rgb = profiled_rgb(upright_image(image))
             save_stock_jpeg(rgb, destination)
         transfer_metadata(source, destination, rgb.size)

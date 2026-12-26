@@ -13,6 +13,32 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageCms
 
+
+class HeadlessExportTests(unittest.TestCase):
+    def test_raw_copy_develops_full_image_with_camera_white_balance(self):
+        from contextlib import nullcontext
+        import numpy as np
+        from microstock_utils import write_rgb_jpeg_copy
+
+        raw = Mock()
+        raw.postprocess.return_value = np.full((12, 20, 3), (240, 40, 20), dtype=np.uint8)
+        decoder = SimpleNamespace(imread=Mock(return_value=nullcontext(raw)))
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "photo.NEF"
+            source.write_bytes(b"test RAW")
+            output = Path(folder) / "copy.tmp"
+            with patch.dict(sys.modules, rawpy=decoder), patch("microstock_utils.transfer_metadata") as transfer:
+                write_rgb_jpeg_copy(source, output)
+            decoder.imread.assert_called_once_with(str(source))
+            raw.postprocess.assert_called_once_with(use_camera_wb=True)
+            transfer.assert_called_once_with(source, output, (20, 12))
+            with Image.open(output) as image:
+                self.assertEqual((image.format, image.mode, image.size), ("JPEG", "RGB", (20, 12)))
+                self.assertEqual(image.info["dpi"], (300, 300))
+                self.assertGreater(image.getpixel((0, 0))[0], 220)
+            self.assertEqual(source.read_bytes(), b"test RAW")
+
+
 class ImageOutputTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

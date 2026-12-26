@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from studio_library import edit_fields, open_library
+from studio_library import edit_fields, edit_many, open_library
 
 
 class StudioLibraryTests(unittest.TestCase):
@@ -19,6 +19,55 @@ class StudioLibraryTests(unittest.TestCase):
 
     def open(self):
         return open_library(self.folder, {".jpg"})
+
+    @patch("studio_library.embedded_fields", return_value={})
+    def test_preview_scans_without_creating_or_resaving_a_workspace(self, _read):
+        job = open_library(self.folder, {".jpg"}, persist=False)
+        self.assertEqual(len(job.data["items"]), 1)
+        self.assertFalse(job.path.parent.exists())
+        job.save()
+        saved = job.path.read_bytes()
+        Image.new("RGB", (20, 30)).save(self.folder / "léto.jpg")
+        preview = open_library(self.folder, {".jpg"}, persist=False)
+        self.assertEqual(len(preview.data["items"]), 2)
+        self.assertEqual(job.path.read_bytes(), saved)
+
+    @patch("studio_library.embedded_fields", return_value={})
+    def test_edit_many_previews_in_library_order_and_saves_once(self, _read):
+        Image.new("RGB", (20, 30)).save(self.folder / "léto.jpg")
+        job = self.open()
+        first, second = [row["id"] for row in job.data["items"]]
+        edit_fields(job, [first], {"title": "Jaro"})
+        before, saved = job.snapshot(), job.path.read_bytes()
+        changes = {second: {"title": "Léto"}, first: {"keywords": "květy, KVĚTY"}}
+        with patch.object(job, "save", wraps=job.save) as save:
+            rows = edit_many(job, changes, persist=False)
+            self.assertEqual([row["id"] for row in rows], [first, second])
+            self.assertEqual(rows[0]["metadata"]["keywords"], ["květy"])
+            self.assertEqual(rows[1]["draft"]["title"], "Léto")
+            rows[0]["fingerprint"].clear()
+            self.assertEqual(job.data, before)
+            self.assertEqual(job.path.read_bytes(), saved)
+            save.assert_not_called()
+            edit_many(job, changes)
+            save.assert_called_once_with()
+        reopened = self.open().data["items"]
+        self.assertEqual(reopened[0]["metadata"], {"title": "Jaro", "description": "", "keywords": ["květy"]})
+        self.assertEqual(reopened[1]["draft"]["title"], "Léto")
+
+    @patch("studio_library.embedded_fields", return_value={})
+    def test_edit_many_rejects_an_invalid_or_missing_row_without_partial_changes(self, _read):
+        Image.new("RGB", (20, 30)).save(self.folder / "léto.jpg")
+        job = self.open()
+        first, second = [row["id"] for row in job.data["items"]]
+        before = job.snapshot()
+        for ident, invalid in ((second, {"title": "x" * 71}), (second, {"other": 1}),
+                               (second, {"keywords": [None]}), ("missing", {"title": "X"})):
+            with self.subTest(ident=ident, invalid=invalid), patch.object(job, "save") as save:
+                with self.assertRaises(ValueError):
+                    edit_many(job, {first: {"title": "Jaro"}, ident: invalid})
+                self.assertEqual(job.data, before)
+                save.assert_not_called()
 
     def test_partial_title_survives_reopen_and_can_be_completed(self):
         job = self.open()
