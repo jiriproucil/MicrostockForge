@@ -14,7 +14,13 @@ Manual edits and exports run on your computer. You can also upscale the images o
 
 *Edit the selected photos in the panel on the right while keeping the rest of the shoot in view.*
 
-### Download and first launch
+### Download and run
+
+Extract the [Windows x64 ZIP](https://github.com/jiriproucil/MicrostockForge/releases/latest/download/MicrostockForge-Windows-x64.zip) into a new writable folder and run `Start.bat`. The first run downloads Python, the photo libraries and ExifTool. For local AI, close the app and run `Start-with-local-AI.bat`. The additional libraries take several GB.
+
+You may download, install and use the released program free of charge for personal and professional purposes, including commercial work. This permission excludes modification and redistribution. All other rights are reserved. Third-party components retain their own licenses.
+
+### Run from source
 
 1. Install 64-bit [Python](https://www.python.org/downloads/) 3.10, 3.11 or 3.12. On Windows, select **Add python.exe to PATH** in the installer.
 2. In the application repository, open the [latest release](https://github.com/jiriproucil/MicrostockForge/releases/latest) and download **Source code (zip)**. Extract the archive to a separate writable folder.
@@ -90,7 +96,13 @@ Ruční úpravy a export probíhají na vašem počítači. Volitelně můžete 
 
 *Vpravo upravujete metadata právě vybraných snímků. V galerii můžete dál porovnávat záběry z celé série.*
 
-### Stažení a první spuštění
+### Stažení a spuštění
+
+Rozbalte [ZIP pro Windows x64](https://github.com/jiriproucil/MicrostockForge/releases/latest/download/MicrostockForge-Windows-x64.zip) do nové zapisovatelné složky a spusťte `Start.bat`. Při prvním spuštění se stáhne Python, knihovny pro práci s fotografiemi a ExifTool. Pro místní AI aplikaci zavřete a spusťte `Start-with-local-AI.bat`. Další knihovny zaberou několik GB.
+
+Vydaný program si můžete zdarma stáhnout, nainstalovat a používat pro osobní i pracovní účely včetně komerční práce. Povolení nezahrnuje úpravy ani další šíření programu. Ostatní práva zůstávají vyhrazena. Pro součásti třetích stran platí jejich vlastní licence.
+
+### Spuštění ze zdrojů
 
 1. Nainstalujte 64bitový [Python](https://www.python.org/downloads/) 3.10, 3.11 nebo 3.12. Ve Windows při instalaci zaškrtněte **Add python.exe to PATH**.
 2. V repozitáři programu otevřete [nejnovější vydání](https://github.com/jiriproucil/MicrostockForge/releases/latest) a stáhněte **Source code (zip)**. Archiv rozbalte do samostatné složky, do které můžete zapisovat.
