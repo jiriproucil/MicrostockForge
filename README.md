@@ -8,7 +8,7 @@
 
 MicrostockForge helps you prepare photos for any stock photography platform. Select a batch of images, edit titles, descriptions and keywords, then export JPEG copies with the metadata embedded in each file.
 
-Manual edits and exports run on your computer. You can also upscale the images or use AI to draft descriptions and keywords.
+Manual edits and exports run on your computer. You can also upscale the images or use AI to draft titles, descriptions and keywords.
 
 ![Photo library with thumbnails and an editor for titles, descriptions and keywords](assets/en/library.png)
 
@@ -90,7 +90,7 @@ The library saves drafts and edits in the hidden `.microstockforge-v3` subfolder
 
 V aplikaci MicrostockForge připravíte fotografie pro libovolnou fotobanku. Vyberete sérii snímků, upravíte názvy, popisy a klíčová slova a exportujete kopie ve formátu JPEG s metadaty uloženými přímo v každém souboru.
 
-Ruční úpravy a export probíhají na vašem počítači. Volitelně můžete obrázky zvětšit nebo si nechat navrhnout popisky pomocí AI.
+Ruční úpravy a export probíhají na vašem počítači. Volitelně můžete obrázky zvětšit nebo si nechat navrhnout názvy, popisky a klíčová slova pomocí AI.
 
 ![Knihovna fotografií s náhledy a editorem názvu, popisu a klíčových slov](assets/cs/library.png)
 
