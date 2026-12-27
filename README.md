@@ -6,7 +6,7 @@
 
 ## English
 
-Prepare a batch of photographs for Adobe Stock and Shutterstock. Select images in the library, edit titles, descriptions and keywords, then export JPEG copies with embedded metadata. Each batch comes with a separate CSV file for each agency.
+MicrostockForge helps you prepare photos for any stock photography platform. Select a batch of images, edit titles, descriptions and keywords, then export JPEG copies with the metadata embedded in each file.
 
 Manual edits and exports run on your computer. You can also upscale the images or use AI to draft descriptions and keywords.
 
@@ -88,7 +88,7 @@ The library saves drafts and edits in the hidden `.microstockforge-v3` subfolder
 
 ## Česky
 
-Připravte celou sérii fotografií pro Adobe Stock a Shutterstock. V jedné knihovně vyberete snímky, doplníte názvy, popisy a klíčová slova a vytvoříte kopie JPEG s vloženými metadaty. Ke každé dávce dostanete samostatný soubor CSV pro každou fotobanku.
+V aplikaci MicrostockForge připravíte fotografie pro libovolnou fotobanku. Vyberete sérii snímků, upravíte názvy, popisy a klíčová slova a exportujete kopie ve formátu JPEG s metadaty uloženými přímo v každém souboru.
 
 Ruční úpravy a export probíhají na vašem počítači. Volitelně můžete obrázky zvětšit nebo si nechat navrhnout popisky pomocí AI.
 
